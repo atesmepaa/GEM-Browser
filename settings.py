@@ -1,3 +1,4 @@
+import copy
 import json
 import os
 
@@ -68,6 +69,13 @@ class BrowserSettings:
             "win_w": 1024,
             "win_h": 768,
             "win_maximized": False,
+            # Sitede hatırlanan izin kararları: "host|FeatureAdı" -> granted/denied
+            "origin_permissions": {},
+            # Videolar tıklama beklemeden otomatik oynasın (Chromium
+            # varsayılanı çapraz-origin için jest ister).
+            "media_autoplay": False,
+            # Site bazlı kalıcı zoom: host -> faktör (1.0 = normal)
+            "site_zoom": {},
             # Arama motoru: "brave" (varsayılan) | "duckduckgo" |
             # "startpage" | "google" | "custom". "custom" seçiliyken
             # custom_search_url kullanılır (bkz. router.build_search_url).
@@ -84,27 +92,80 @@ class BrowserSettings:
             "vpn_port": 9050,
         }
         self.current = self.load()
+        # Bu örneğin YÜKLENDİĞİ andaki değerlerin anlık görüntüsü. save()
+        # sırasında "bu pencere hangi anahtarları değiştirdi?" sorusunu
+        # yanıtlamak için kullanılır (aşağıdaki çoklu-pencere notu).
+        #
+        # DERİN KOPYA ZORUNLU: dict() sığ kopyadır ve "site_zoom" /
+        # "origin_permissions" gibi İÇ İÇE sözlüklerle PAYLAŞILIR.
+        # window.py bu alanları YERİNDE değiştiriyor
+        # (zmap[host] = factor / perms[key] = "granted"); sığ kopyada
+        # baseline[key] ile current[key] AYNI nesne olduğu için karşılaştırma
+        # her zaman eşit çıkıyor, anahtar "değişmemiş" sayılıyor ve
+        # değişiklik diske HİÇ yazılmıyordu (site bazlı zoom ve izin
+        # kararları kalıcı değildi). current yalnız JSON-uyumlu değerler
+        # içerdiği için deepcopy güvenlidir.
+        self._baseline = copy.deepcopy(self.current)
 
     def load(self):
         if os.path.exists(SETTINGS_FILE):
             try:
                 with open(SETTINGS_FILE, "r", encoding="utf-8") as f:
                     data = json.load(f)
-                    merged = self.default_settings.copy()
+                    # DERİN KOPYA: .copy() iç içe sözlükleri default_settings
+                    # ile paylaşıyordu; çağıranın site_zoom'a yazması
+                    # varsayılanları da kirletiyor ve "ilk yazım kazara
+                    # çalışıyor" gibi görünüyordu.
+                    merged = copy.deepcopy(self.default_settings)
                     merged.update(data)
                     return merged
             except Exception:
-                return self.default_settings.copy()
-        return self.default_settings.copy()
+                return copy.deepcopy(self.default_settings)
+        return copy.deepcopy(self.default_settings)
 
-    def save(self):
+    def _changed_keys(self):
+        """Bu pencerenin GERÇEKTEN değiştirdiği anahtarlar (baseline'a göre)."""
+        changed = {}
+        for key, value in self.current.items():
+            if key not in self._baseline or self._baseline[key] != value:
+                changed[key] = value
+        return changed
+
+    def save(self) -> bool:
+        """Ayarları diske yazar. True: kaydedildi. False: KAYDEDİLEMEDİ.
+
+        Dönüş değeri eklendi: önceden hata sessizce yutuluyordu, çağıran
+        taraf "Kaydet"e basıldıktan sonra hiçbir şeyin değişmediğini
+        (disk dolu / salt-okunur config dizini) ancak bir sonraki açılışta
+        fark ediyordu. Çağıranlar artık kullanıcıyı uyarabilir.
+
+        ÇOKLU PENCERE KORUMASI: her MainWindow kendi BrowserSettings()
+        kopyasını tutar. Tüm sözlüğü olduğu gibi yazmak, B penceresi
+        A'da yapılan değişiklikleri (tema, vurgu, adblock, izinler,
+        site_zoom...) A penceresi eski bir anlık görüntüyle yazdığı için
+        sessizce GERİ ALIYORDU — son kapanan pencere her zaman kazanıyordu.
+        Bu yüzden önce diskteki güncel içerik yeniden okunur, üzerine
+        YALNIZCA bu pencerenin değiştirdiği anahtarlar yazılır.
+        """
         try:
-            with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
-                json.dump(self.current, f, indent=4)
+            from gem_browser.paths import atomic_write_text
+            changed = self._changed_keys()
+            merged = self.load()
+            merged.update(changed)
+            atomic_write_text(SETTINGS_FILE, json.dumps(merged, indent=4, ensure_ascii=False))
             secure_chmod(SETTINGS_FILE)
+            # Yerel görünümü de diske eşitle — yerine GÜNCEL dict'i koy
+            # (in-place: window.py yerel `s = self.settings.current`
+            # referansları tutuyor, yeniden bağlama onları koparırdı).
+            # Aksi halde _baseline diskteki, current eski değerde kalır ve
+            # bir sonraki save() başka pencerenin işini yine bozardı.
+            self.current.clear()
+            self.current.update(merged)
+            self._baseline = copy.deepcopy(merged)
+            return True
         except OSError:
             # Disk dolu/izin hatasında ayarlar kaydedilemeyebilir; çağıran
             # tarafın (window.py) akışı bunu beklemez — çökmek yerine sessiz
             # geç. Kaydedilemeyen ayarlar bir sonraki açılışta eski haline
             # döner; bu, kullanıcıyı çökertmekten iyidir.
-            pass
+            return False

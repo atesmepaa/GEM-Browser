@@ -18,7 +18,7 @@ dönüş değeri (onay = bool) QEventLoop ile senkron korunur — mevcut tüm
 
 from PyQt6.QtWidgets import (
     QDialog, QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
-    QGraphicsDropShadowEffect, QApplication
+    QGraphicsDropShadowEffect
 )
 from PyQt6.QtCore import Qt, pyqtSignal, QRect, QEventLoop, QTimer
 from PyQt6.QtGui import QColor, QFont, QFontMetrics
@@ -34,6 +34,11 @@ _LIGHT_POPUP_COLORS = {
     "text": "#1a1a1a", "muted": "#666666", "hover": "rgba(0, 0, 0, 0.05)",
 }
 _POPUP_FONT = "'Segoe UI', 'Ubuntu', sans-serif"
+
+# Onay kartlarının zorunlu kapanma süresi (bkz. _run_overlay). Kullanıcı
+# bir şeye karar vermezse kart bu sürede "dismissed" ile kapanır; çağıran
+# False alır ve işlem yapılmaz. Sonsuza kadar açık kalmaması için şart.
+_OVERLAY_WATCHDOG_MS = 60000
 
 
 def _popup_theme(widget) -> str:
@@ -56,6 +61,16 @@ def _popup_theme(widget) -> str:
     return "dark"
 
 
+def _is_tr(widget) -> bool:
+    """Ana pencerenin dili TR mi? (_popup_theme ile aynı zincirleme.)"""
+    for attr in ("lang",):
+        value = getattr(widget, attr, None)
+        if value:
+            return value == "tr"
+    parent = widget.parentWidget() if hasattr(widget, "parentWidget") else None
+    return getattr(parent, "lang", "tr") == "tr"
+
+
 def _popup_accent(widget) -> str:
     """`_popup_theme` ile aynı ebeveyn-zinciri mantığıyla en yakın
     `settings` kaynağını bulup oradaki (varsa) özel vurgu rengini,
@@ -75,7 +90,7 @@ def _popup_accent(widget) -> str:
 
 def _make_card(parent, title, message, buttons, icon_glyph="", theme="dark", accent=None):
     """ModernPopup ve OverlayPopup'ın paylaştığı kart inşası.
-    (card, button_widgets) döndürür — layout'a eklenmesi çağıranın işi."""
+    card döndürür — layout'a eklenmesi çağıranın işi."""
     colors = _LIGHT_POPUP_COLORS if theme == "light" else _DARK_POPUP_COLORS
     accent = accent or gem_theme.default_accent_for_theme(theme)
     accent_hover = gem_theme.lighten(accent)
@@ -137,11 +152,6 @@ def _make_card(parent, title, message, buttons, icon_glyph="", theme="dark", acc
         text_col.addWidget(title_lbl)
     msg_lbl = QLabel(message)
     msg_lbl.setWordWrap(True)
-    # ÖNEMLİ: msg_lbl, iç içe QHBoxLayout (top_row) -> QVBoxLayout
-    # (text_col) içinde. Qt'nin layout sistemi, wordWrap açık bir
-    # QLabel'ın "heightForWidth" bilgisini bu tür iç içe kutu
-    # layout'lar üzerinden dış layout'a doğru iletmiyor (bilinen bir
-    # sınırlama) — gereken yüksekliği QFontMetrics ile elle hesaplıyoruz.
     icon_col_width = 26 + 10 if icon_glyph else 0
     wrap_width = 360 - 28 - icon_col_width
     metrics = QFontMetrics(msg_lbl.font())
@@ -160,6 +170,10 @@ def _make_card(parent, title, message, buttons, icon_glyph="", theme="dark", acc
     btn_row.addStretch()
     for text, role in buttons:
         btn = QPushButton(text)
+        if role == "primary":
+            btn.setObjectName("primaryBtn")
+        elif role == "danger":
+            btn.setObjectName("dangerBtn")
         btn.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_row.addWidget(btn)
     content.addLayout(btn_row)
@@ -177,7 +191,16 @@ def _make_card(parent, title, message, buttons, icon_glyph="", theme="dark", acc
 class OverlayPopup(QWidget):
     """Ana pencere içine yerleşen, adres çubuğu altına ankrajlanan
     non-modal bilgi/onay kartı. complete(role) ile kapanır; completed(role)
-    kararı bildirir. Wayland dahil konum garantilidir (child widget)."""
+    kararı bildirir. Wayland dahil konum garantilidir (child widget).
+
+    KAPANMA YOLU ZORUNLUDUR: _run_overlay içinde İÇ İÇE QEventLoop
+    çalıştırıyor ve kartın tek çıkışı butonlara tıklamaktı. Butonlardan
+    birine ulaşılamayacak kadar dışarıya kayarsa (aşağıdaki kırpmayı
+    eklemeden önce özellikle pencere küçültülünce) ya da kart ekran
+    dışına itilirse döngü ASLA dönmüyor ve çağıran slot kalıcı kilitleniyordu
+    (örn. _fail_url_download geçmiş güncellemesini hiç yapamıyordu).
+    Bu yüzden: ESC/Enter ile kapanır, kapatma düğmesi vardır ve
+    _run_overlay güvenlik ağı olarak bir zaman aşımı koyar."""
 
     completed = pyqtSignal(str)
 
@@ -186,8 +209,8 @@ class OverlayPopup(QWidget):
         self._done = False
         self._completed_role = None
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
 
-        # dinamik genişlik: içerik metnine sığar (260–380 px bandı)
         fm = QFontMetrics(QFont("Segoe UI", 10))
         msg_w = fm.horizontalAdvance(message)
         title_w = fm.horizontalAdvance(title) if title else 0
@@ -200,10 +223,57 @@ class OverlayPopup(QWidget):
 
         for text, role in buttons:
             btn = self._button_for(text)
-            btn.clicked.connect(lambda checked=False, r=role: self.complete(r))
+            if btn is not None:
+                btn.clicked.connect(lambda checked=False, r=role: self.complete(r))
+
+        # Kapatma düğmesi: döngünün üçüncü çıkış yolu (ESC/Enter ve
+        # zaman aşımı dışında). Kart yine de görsel bir "X" taşır.
+        close_btn = QPushButton("✕", self)
+        close_btn.setFixedSize(22, 22)
+        close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        close_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        close_btn.setToolTip("Kapat" if _is_tr(self) else "Close")
+        close_btn.setStyleSheet(
+            "QPushButton{background:transparent;border:none;color:%s;font-size:13px;}"
+            "QPushButton:hover{background:%s;}" % (
+                "#c9c9d4" if theme == "dark" else "#6a6a72",
+                "rgba(128,128,128,0.25)"))
+        close_btn.clicked.connect(lambda: self.complete("dismissed"))
+        close_btn.move(self.width() - 26, 4)
+        self._close_btn = close_btn
+        self.resize(self.width(), self.sizeHint().height())
+        close_btn.raise_()
+
+    def keyPressEvent(self, event):
+        # ESC kartı iptal eder; Enter birincil butonu tetikler. İkisi de
+        # döngüye çıkış verir (aksi halde ESC işlevsiz kalıyordu).
+        key = event.key()
+        if key == Qt.Key.Key_Escape:
+            self.complete("dismissed")
+            return
+        if key in (Qt.Key.Key_Enter, Qt.Key.Key_Return):
+            primary = self._primary_button()
+            if primary is not None:
+                primary.click()
+            else:
+                self.complete("dismissed")
+            return
+        super().keyPressEvent(event)
+
+    def _primary_button(self):
+        """_make_card butonlara 'primaryBtn'/'dangerBtn' objectName'i veriyor."""
+        for name in ("primaryBtn", "dangerBtn"):
+            btn = self.findChild(QPushButton, name)
+            if btn is not None:
+                return btn
+        return None
+
+    def closeEvent(self, event):
+        # Pencere X'iyle / programatik close() ile kapatılırsa da döngü çıksın.
+        self.complete("dismissed")
+        super().closeEvent(event)
 
     def _button_for(self, text):
-        from PyQt6.QtWidgets import QPushButton
         for b in self.findChildren(QPushButton):
             if b.text() == text:
                 return b
@@ -220,7 +290,11 @@ class OverlayPopup(QWidget):
 
     def position_at_url_bar(self, anchor_widget, stack_index: int = 0):
         """Adres çubuğunun hemen altına, sol kilit simgesinin altına
-        hizalar (ana pencere koordinatları — Wayland dahil garantili)."""
+        hizalar (ana pencere koordinatları — Wayland dahil garantili).
+
+        KIRPMA: non-modal olduğu için kullanıcı onay açıkken pencereyi
+        küçültebilir. Kırpmadan önce kart pencere dışına taşabiliyor,
+        tıklanamaz oluyor ve _run_overlay'ın döngüsü hiç dönmüyordu."""
         self.adjustSize()
         parent = self.parentWidget()
         if anchor_widget is not None and parent is not None:
@@ -230,12 +304,19 @@ class OverlayPopup(QWidget):
             y = bl.y() + 6 + stack_index * (self.height() + 8)
         else:
             x, y = 40, 96
+        x = max(0, min(int(x), parent.width() - self.width()))
+        y = max(0, min(int(y), parent.height() - self.height()))
         self.move(x, y)
 
     def show_at(self, anchor_widget, stack_index: int = 0):
         self.position_at_url_bar(anchor_widget, stack_index)
         self.show()
         self.raise_()
+        # Odak ZORUNLU: gösterilen yeni bir NON-WİNDOW child widget'a Qt
+        # otomatik odak vermez. Klavye odağı adres çubuğunda kaldığı için
+        # keyPressEvent hiç çalışmıyor ve docstring'in vaat ettiği ESC
+        # çıkışı fiilen yoktu.
+        self.setFocus(Qt.FocusReason.PopupFocusReason)
 
 
 def _uses_overlay(parent) -> bool:
@@ -248,7 +329,14 @@ def _run_overlay(parent, title, message, buttons, icon_glyph, auto_close_ms=None
     """Overlay pop-up'ı gösterip karar kullanıcıdan gelene kadar (veya
     otomatik kapanana kadar) senkron bekler — mevcut çağrılar değişmeden
     çalışır, ama artık BLOKLAMAZ: bekleme sırasında tarayıcı kullanılabilir.
-    Dönen değer: tıklanan butonun rolü ('primary'/'danger'/'secondary'/None)."""
+    Dönen değer: tıklanan butonun rolü ('primary'/'danger'/'secondary'/None).
+
+    GÜVENLİK AĞI: auto_close_ms verilmediğinde (tüm show_modern_confirm
+    çağrıları) kartın ESC/kapatma düğmesi dışında tek kalıcı çıkış yolu
+    butonlara tıklamaktı. Butonlara ulaşılamıyorsa döngü hiç dönmüyor ve
+    çağıran slot kalıcı kilitleniyordu. Bu yüzden onay kartları için
+    _OVERLAY_WATCHDOG_MS sonunda "dismissed" ile kapatılır — çağıran
+    False/"dismissed" alıp normal akışına devam eder."""
     theme = _popup_theme(parent)
     accent = _popup_accent(parent)
     overlay = OverlayPopup(parent, title, message, buttons, icon_glyph, theme, accent)
@@ -262,6 +350,15 @@ def _run_overlay(parent, title, message, buttons, icon_glyph, auto_close_ms=None
     if auto_close_ms:
         auto_role = buttons[0][1] if buttons else "primary"
         QTimer.singleShot(auto_close_ms, lambda: overlay.complete(auto_role))
+    else:
+        # HER auto_close_ms'siz çağrıda güvenlik ağı. Önceden yalnız
+        # "danger" butonlu kartlara uygulanıyordu; oysa
+        # show_modern_confirm(danger=False) düzeni [(no,secondary),
+        # (yes,primary)] üretiyor ve o zaman hiç zamanlayıcı kurulmuyordu.
+        # Butonlara ulaşılamazsa loop.exec() hiç dönmüyor ve çağıran slot
+        # kalıcı kilitleniyordu.
+        QTimer.singleShot(_OVERLAY_WATCHDOG_MS,
+                          lambda: overlay.complete("dismissed"))
     loop.exec()
     return getattr(overlay, "_completed_role", None)
 
@@ -285,12 +382,12 @@ class ModernPopup(QDialog):
 
         for text, role in buttons:
             btn = self._button_for(text)
-            btn.clicked.connect(lambda checked=False, r=role: self._on_button(r))
+            if btn is not None:
+                btn.clicked.connect(lambda checked=False, r=role: self._on_button(r))
 
         self.adjustSize()
 
     def _button_for(self, text):
-        from PyQt6.QtWidgets import QPushButton
         for b in self.findChildren(QPushButton):
             if b.text() == text:
                 return b

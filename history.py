@@ -22,6 +22,13 @@ HISTORY_FILE = config_path("gem_history.json")
 # bile birkaç MB'ı geçmez, günlük kullanım için fazlasıyla yeterli.
 MAX_HISTORY_ENTRIES = 10_000
 
+# Kullanıcının geçmişi son kez TEMİZLEDİĞİ an. Bu süreçteki tüm pencereler
+# aynı modülü paylaştığı için tek bir zaman damgası yeterlidir: temizleme
+# sonrasında başka bir pencerenin bayat bellek listesi yazmaya çalışsa
+# save_history bu damgadan eski girdileri eler (aksi halde "geçmişi temizle"
+# sessizce kendini geri alıyordu).
+_CLEARED_AT = 0.0
+
 
 def load_history() -> list:
     """Diskteki geçmişi, en eskiden en yeniye sıralı liste olarak döndürür."""
@@ -41,9 +48,55 @@ def load_history() -> list:
 
 
 def save_history(entries: list) -> None:
+    """Geçmişi diske yazar.
+
+    ÇOKLU PENCERE KORUMASI: her normal pencere bellekte kendi tam kopyasını
+    tutar ve üç saniyelik _flush_history ile yazar. Düz yazımda, daha önce
+    açılmış bir pencere kendi bayat listesiyle yazınca diğer pencerenin
+    o arada kaydettiği ziyaretler SILINIYORDU (sessiz veri kaybı).
+
+    Bu yüzden yazmadan önce diskteki güncel içerik okunur ve birleştirilir.
+    Birleştirme iki kurala uyar:
+
+    1. TEKİLLEŞTİRME ANAHTARI SADECE 'url'. add_entry, aynı sayfa yeniden
+       yüklendiğinde son satırı GÜNCELLEYİp timestamp'ı tazeler; yani
+       (url, timestamp) anahtarı her F5'te yeni bir satır üretiyordu ve
+       geçmiş aynı adres için tıklı tıklı şişiyordu. Artık url başına tek
+       satır tutulur, en YENİ timestamp kazanır.
+
+    2. TEMİZLEME KORUMASI. clear_history() bir zaman damgası kaydeder;
+       bu damgadan ESKİ girdiler birleştirmede düşürülür. Aksi halde
+       'geçmişi temizle' sonrasında başka bir pencerenin bayat bellek
+       listesi yazınca silinen kayıtlar GERİ GELİYORDU — gizlilik
+       özelliği sessizce kendini götürüyordu.
+
+    Temizleme sonrası tüm listeler boş olduğundan (entries == []) kayıp
+    girdi birleştirmesi yapılmaz."""
     try:
-        with open(HISTORY_FILE, "w", encoding="utf-8") as f:
-            json.dump(entries, f, indent=2, ensure_ascii=False)
+        from gem_browser.paths import atomic_write_text
+        to_write = entries
+        if entries:
+            disk = load_history()
+            pool = list(disk) + list(entries)
+            # (1) temizleme damgasından eski olanları ele
+            if _CLEARED_AT:
+                pool = [e for e in pool
+                        if (e.get("timestamp") or 0) >= _CLEARED_AT]
+            # geçerli girdiler
+            pool = [e for e in pool
+                    if isinstance(e, dict) and isinstance(e.get("url"), str) and e["url"]]
+            # (2) url başına tek satır: en yeni timestamp kazanır
+            newest = {}
+            for entry in pool:
+                key = entry["url"]
+                prev = newest.get(key)
+                if prev is None or (entry.get("timestamp") or 0) > (prev.get("timestamp") or 0):
+                    newest[key] = entry
+            merged = sorted(newest.values(), key=lambda e: e.get("timestamp") or 0)
+            if len(merged) > MAX_HISTORY_ENTRIES:
+                merged = merged[-MAX_HISTORY_ENTRIES:]
+            to_write = merged
+        atomic_write_text(HISTORY_FILE, json.dumps(to_write, indent=2, ensure_ascii=False))
         secure_chmod(HISTORY_FILE)
     except Exception:
         pass
@@ -74,5 +127,11 @@ def add_entry(entries: list, url: str, title: str = "", save: bool = True) -> li
 
 
 def clear_history() -> list:
+    global _CLEARED_AT
+    # Tam temizleme anı. Tampon EKLENMEZ: küçük bir marj, temizlemeden
+    # hemen sonra yapılan meşru bir ziyareti de "eski" sayıp düşürürdü.
+    # Karşılaştırma kesin "<" ile yapılır, böylece aynı anda kaydedilen
+    # bir ziyaret korunur.
+    _CLEARED_AT = time.time()
     save_history([])
     return []

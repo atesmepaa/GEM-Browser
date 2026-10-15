@@ -1,6 +1,28 @@
 from PyQt6.QtCore import QUrl
 import os
+import re
 import urllib.parse
+
+# localhost ve özel ağ IP'leri: tarayıcı bunları arama sorgusuna çevirmemeli
+_LOCAL_RE = re.compile(r"^localhost(:\d+)?(/.*)?$", re.IGNORECASE)
+_IPV4_RE = re.compile(r"^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(:\d+)?(/.*)?$")
+_IPV6_LOCAL_RE = re.compile(r"^\[::1\](:\d+)?(/.*)?$", re.IGNORECASE)
+
+
+def _is_local_or_private_target(text: str) -> bool:
+    if _LOCAL_RE.match(text) or _IPV6_LOCAL_RE.match(text):
+        return True
+    m = _IPV4_RE.match(text)
+    if m:
+        octets = [int(m.group(i)) for i in range(1, 5)]
+        if all(0 <= o <= 255 for o in octets):
+            first = octets[0]
+            # 127/8 loopback, 10/8, 172.16/12, 192.168/16, 169.254/16
+            if first == 127 or first == 10 or (first == 192 and octets[1] == 168) \
+               or (first == 172 and 16 <= octets[1] <= 31) \
+               or (first == 169 and octets[1] == 254):
+                return True
+    return False
 
 # Yerleşik arama motorları: anahtar -> (görünen ad, ?q= eklenmiş URL öneki).
 # "custom" burada YOK: kullanıcı Ayarlar'dan kendi URL'ini girer (bkz.
@@ -71,6 +93,12 @@ def resolve_url(input_text: str, engine: str = "brave", custom_url: str = "") ->
         expanded = os.path.expanduser(text)
         if os.path.exists(expanded):
             return QUrl.fromLocalFile(os.path.abspath(expanded))
+
+    # localhost ve özel ağ IP'leri (+port): http:// olarak aç — bunlar
+    # arama sorgusuna çevrilirse veya https:// zorlanırsa yerel
+    # geliştirme sunucuları (localhost:3000, 192.168.1.1:8080) açılmaz.
+    if _is_local_or_private_target(text):
+        return QUrl(f"http://{text}")
 
     if " " not in text and "." in text:
         return QUrl(f"https://{text}")

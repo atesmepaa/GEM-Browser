@@ -20,7 +20,7 @@ Sekme başka bir origin'e gezinirse bekleyen kartlar otomatik reddedilir
 """
 
 from PyQt6.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
+    QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QCheckBox,
     QGraphicsDropShadowEffect
 )
 from PyQt6.QtCore import Qt, pyqtSignal
@@ -99,7 +99,8 @@ class PermissionPopup(QWidget):
 
     completed = pyqtSignal(bool)  # granted
 
-    def __init__(self, origin_host: str, feature, lang: str = "tr", parent=None, accent: str = None):
+    def __init__(self, origin_host: str, feature, lang: str = "tr", parent=None, accent: str = None,
+                 remember: bool = True):
         super().__init__(parent)
         self.origin_host = origin_host or ""
         self.feature = feature
@@ -128,17 +129,37 @@ class PermissionPopup(QWidget):
         card = QWidget(self)
         card.setObjectName("permCard")
         root.addWidget(card)
+        # Tema: bu kart önceden paleti SERT KODLUYDU ve ui_theme'e hiç
+        # bakmıyordu — açık temada koyu bir kart açık arayüzün içinde
+        # beliriyordu. Diğer tüm pop-up'lar (modern_popup, url_suggestions)
+        # ayarlardan tema çözüyor.
+        is_light = False
+        try:
+            win = self.window() if hasattr(self, "window") else None
+            settings_obj = getattr(win, "settings", None)
+            current = getattr(settings_obj, "current", settings_obj)
+            if isinstance(current, dict):
+                is_light = (current.get("ui_theme") or "dark") == "light"
+        except Exception:
+            is_light = False
+        card_bg = "#ffffff" if is_light else "#242424"
+        card_border = "rgba(0, 0, 0, 0.12)" if is_light else "rgba(255, 255, 255, 0.10)"
+        text_col = "#1a1a1a" if is_light else "#ffffff"
+        muted_col = "#5f5f66" if is_light else "#b8b8c0"
+        btn_col = "#5f5f66" if is_light else "#b0b0b0"
+        btn_border = "rgba(0, 0, 0, 0.16)" if is_light else "rgba(255, 255, 255, 0.12)"
+        btn_hover = "rgba(0, 0, 0, 0.05)" if is_light else "rgba(255, 255, 255, 0.06)"
         card.setStyleSheet(
-            "QWidget#permCard { background-color: #242424; border: 1px solid rgba(255, 255, 255, 0.10); "
+            f"QWidget#permCard {{ background-color: {card_bg}; border: 1px solid {card_border}; "
             "border-radius: 12px; } "
-            f"QLabel {{ background: transparent; color: #ffffff; font-family: '{UI_FONT_FAMILY}'; }}"
+            f"QLabel {{ background: transparent; color: {text_col}; font-family: '{UI_FONT_FAMILY}'; }}"
             "QLabel#permHost { font-size: 12px; font-weight: 600; } "
-            "QLabel#permDesc { font-size: 12px; color: #b8b8c0; } "
+            f"QLabel#permDesc {{ font-size: 12px; color: {muted_col}; }} "
             "QLabel#permIcon { font-size: 16px; background: transparent; } "
-            "QPushButton { background-color: transparent; color: #b0b0b0; border: 1px solid rgba(255, 255, 255, 0.12); "
+            f"QPushButton {{ background-color: transparent; color: {btn_col}; border: 1px solid {btn_border}; "
             f"font-family: '{UI_FONT_FAMILY}'; font-size: 12px; font-weight: 500; "
             "padding: 5px 14px; border-radius: 14px; } "
-            "QPushButton:hover { background-color: rgba(255, 255, 255, 0.06); color: #ffffff; } "
+            f"QPushButton:hover {{ background: {btn_hover}; color: {text_col}; }} "
             "QPushButton#allowBtn { background-color: " + accent + "; color: " + accent_text + "; border: 1px solid " + accent + "; } "
             "QPushButton#allowBtn:hover { background-color: " + accent_hover + "; border: 1px solid " + accent_hover + "; }"
         )
@@ -168,6 +189,20 @@ class PermissionPopup(QWidget):
         top_row.addLayout(text_col, 1)
         content.addLayout(top_row)
 
+        # "Bu site için hatırla": işaretlenirse karar settings'e yazılır ve
+        # sonraki istekler sormadan uygulanır (incognito'da gizlenir).
+        self.remember_chk = None
+        self.user_decided = False
+        if remember:
+            chk = QCheckBox("Bu site için hatırla" if lang == "tr" else "Remember for this site")
+            chk.setStyleSheet(
+                "QCheckBox { background: transparent; color: #9a9aa4; font-size: 11px; } "
+                "QCheckBox::indicator { width: 13px; height: 13px; border-radius: 3px; "
+                "border: 1px solid rgba(255, 255, 255, 0.25); background: transparent; } "
+                "QCheckBox::indicator:checked { background: #3daee9; border-color: #3daee9; }")
+            content.addWidget(chk)
+            self.remember_chk = chk
+
         btn_row = QHBoxLayout()
         btn_row.setSpacing(6)
         btn_row.addStretch()
@@ -189,8 +224,8 @@ class PermissionPopup(QWidget):
 
         self.deny_btn = deny_btn
         self.allow_btn = allow_btn
-        deny_btn.clicked.connect(self.reject)
-        allow_btn.clicked.connect(self.accept)
+        deny_btn.clicked.connect(self._on_deny_clicked)
+        allow_btn.clicked.connect(self._on_allow_clicked)
 
     def position_at_url_bar(self, anchor_widget, stack_index: int = 0):
         """Adres çubuğunun hemen altına, sol kilit simgesinin altına
@@ -212,6 +247,15 @@ class PermissionPopup(QWidget):
         self.position_at_url_bar(anchor_widget, stack_index)
         self.show()
         self.raise_()
+
+    def _on_allow_clicked(self):
+        # Kullanıcı bilinçli karar verdi: "hatırla" yalnızca bu durumda geçerli
+        self.user_decided = True
+        self.accept()
+
+    def _on_deny_clicked(self):
+        self.user_decided = True
+        self.reject()
 
     def accept(self):
         self.completed.emit(True)

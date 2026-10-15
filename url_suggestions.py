@@ -40,13 +40,6 @@ from gem_browser import theme as gem_theme
 MAX_LOCAL_SUGGESTIONS = 4
 MAX_REMOTE_SUGGESTIONS = 4
 DEBOUNCE_MS = 150
-# Arama motoru anahtarsız/herkese açık öneri uç noktaları. Brave'in
-# "suggest" uç noktası standart OpenSearch autocomplete biçimini döndürür
-# (["sorgu", ["öneri1", ...]]); DuckDuckGo'nun /ac/ uç noktası ise ya düz
-# string listesi ya da {"phrase": ...} nesne listesi döndürür — ikisi de
-# ayrıştırılır (bkz. _extract_suggestions). Anahtar burada yoksa (google/
-# startpage/custom) uzak öneri YAPILMAZ: sorguyu başka motora sızdırmamak
-# için öneri yalnızca seçili motorun kendi uç noktasından gelir.
 _SUGGEST_ENDPOINTS = {
     "brave": "https://search.brave.com/api/suggest?q=",
     "duckduckgo": "https://duckduckgo.com/ac/?q=",
@@ -112,7 +105,8 @@ def gather_local_suggestions(text: str, bookmarks: list, history: list) -> list:
     seen_urls = set()
 
     for bm in bookmarks:
-        name, url = bm.get("name", ""), bm.get("url", "")
+        name = bm.get("name") if isinstance(bm.get("name"), str) else ""
+        url = bm.get("url") if isinstance(bm.get("url"), str) else ""
         if text_l in name.lower() or text_l in url.lower():
             if url not in seen_urls:
                 results.append({"kind": "bookmark", "title": name or url, "subtitle": url, "url": url})
@@ -120,9 +114,8 @@ def gather_local_suggestions(text: str, bookmarks: list, history: list) -> list:
         if len(results) >= MAX_LOCAL_SUGGESTIONS:
             return results
 
-    # En son ziyaret edilenler önce gösterilsin diye ters sırada geziliyor.
     for url in reversed(history):
-        if url in seen_urls:
+        if not isinstance(url, str) or url in seen_urls:
             continue
         if text_l in url.lower():
             results.append({"kind": "history", "title": url, "subtitle": "Geçmiş", "url": url})
@@ -165,24 +158,25 @@ class RemoteSuggester(QObject):
 
     def request(self, query: str):
         self._pending_query = query
+        # Uçuşta olan isteği TİMEN HEMEN iptal et. Yoksa önceki yanıt
+        # _fire_request içinde, yani DEBOUNCE SÜRESİ SONUNDA iptal
+        # ediliyordu: normal yazma hızında (harf başına ~150-300 ms) her tuş
+        # vuruşu gerçek bir HTTPS isteği üretiyor ve tam TLS el sıkışması
+        # ortasından kesiliyordu. Modül docstring'inin vaat ettiği
+        # "önceki bitmemiş istek iptal edilerek" davranışı buydu.
+        self.cancel()
         self._debounce.start()
 
     def _abort_reply(self, reply: "QNetworkReply"):
-        """İptal edilen QNetworkReply'yi finished bağlantısından koparıp
-        abort+deleteLater yapar. Sızıntı notu: eskiden cancel() yalnızca
-        abort edip referansı düşürüyordu; finished sinyali geldiğinde
-        _on_finished reply None görüp erken döndüğünden deleteLater HİÇ
-        çağrılmıyor ve her tuş vuruşunda bir QNetworkReply birikiyordu.
-        Ayrıca _fire_request'teki 'eski isteği iptal et' yolu, eski reply'ın
-        finished'ını bağlı bırakıyordu — geç ateşlendiğinde YENİ reply'ı
-        erken deleteLater edip verisini düşürüyordu. İki hata da burada
-        bağlantı koparılarak giderilir."""
         try:
             reply.finished.disconnect()
-        except TypeError:
+        except (TypeError, RuntimeError):
             pass
-        reply.abort()
-        reply.deleteLater()
+        try:
+            reply.abort()
+            reply.deleteLater()
+        except RuntimeError:
+            pass
 
     def cancel(self):
         self._debounce.stop()
@@ -196,59 +190,77 @@ class RemoteSuggester(QObject):
             return
         endpoint = suggest_url_for(self._engine)
         if not endpoint:
-            return  # bu motor için uzak öneri desteklenmiyor
+            return
         if self._reply is not None:
             old, self._reply = self._reply, None
             self._abort_reply(old)
 
         encoded = QUrl.toPercentEncoding(query).data().decode("ascii")
         req = QNetworkRequest(QUrl(endpoint + encoded))
-        # Bu uç noktalar tarayıcı olmayan/UA'sız isteklere karşı daha
-        # seçici davranabiliyor; gerçek bir tarayıcıdan geldiğini belirtmek
-        # için standart bir User-Agent ekleniyor.
         req.setRawHeader(b"User-Agent", b"Mozilla/5.0 (X11; Linux x86_64) GEM-Browser/1.0")
         req.setRawHeader(b"Accept", b"application/json")
+        req.setAttribute(
+            QNetworkRequest.Attribute.RedirectPolicyAttribute,
+            QNetworkRequest.RedirectPolicy.ManualRedirectAttribute)
+        req.setTransferTimeout(5000)
         reply = self._manager.get(req)
         self._reply = reply
-        # reply'ı lambda'ya kapatarak yakala: finished geldiğinde
-        # self._reply artık başka (yeni) bir istek olabilir.
-        reply.finished.connect(lambda q=query, r=reply: self._on_finished(q, r))
+        reply.finished.connect(
+            lambda q=query, r=reply, u=endpoint: self._on_finished(q, r, u, 3))
 
-    def _on_finished(self, query: str, reply: "QNetworkReply"):
+    def _on_finished(self, query: str, reply: "QNetworkReply", endpoint: str = "",
+                     redirects_left: int = 3):
         if self._reply is reply:
             self._reply = None
         try:
+            redirect = reply.attribute(
+                QNetworkRequest.Attribute.RedirectionTargetAttribute)
+            if redirect is not None:
+                if redirects_left <= 0:
+                    self.suggestions_ready.emit(query, [])
+                    return
+                red_url = redirect if isinstance(redirect, QUrl) else QUrl(str(redirect))
+                base_url = reply.url() if not reply.url().isEmpty() else QUrl(endpoint)
+                target = base_url.resolved(red_url)
+                current = QUrl(endpoint) if endpoint else base_url
+                if (target.scheme() != current.scheme()
+                        or target.host() != current.host()
+                        or target.port(-1) != current.port(-1)):
+                    return
+                follow = QNetworkRequest(target)
+                follow.setRawHeader(b"User-Agent", b"Mozilla/5.0 (X11; Linux x86_64) GEM-Browser/1.0")
+                follow.setRawHeader(b"Accept", b"application/json")
+                follow.setAttribute(
+                    QNetworkRequest.Attribute.RedirectPolicyAttribute,
+                    QNetworkRequest.RedirectPolicy.ManualRedirectAttribute)
+                follow.setTransferTimeout(5000)
+                new_reply = self._manager.get(follow)
+                self._reply = new_reply
+                new_reply.finished.connect(
+                    lambda q=query, r=new_reply, u=endpoint, rl=redirects_left - 1:
+                    self._on_finished(q, r, u, rl))
+                return
+
             if reply.error() == QNetworkReply.NetworkError.NoError:
                 raw = bytes(reply.readAll())
                 data = json.loads(raw.decode("utf-8", errors="ignore"))
                 items = _extract_suggestions(data)
                 self.suggestions_ready.emit(query, items[:MAX_REMOTE_SUGGESTIONS])
+            else:
+                self.suggestions_ready.emit(query, [])
         except Exception:
-            pass
+            self.suggestions_ready.emit(query, [])
         finally:
             reply.deleteLater()
 
 
 # --------------------------------------------------------------- arayüz ---
 
-# Satır simgeleri artık emoji değil, toolbar/menüde de kullanılan aynı ince
-# çizgili SVG ikon seti (bkz. icons.py) — böylece adres çubuğu önerileri de
-# geri kalan arayüzle (renk/kalınlık/DPI netliği açısından) birebir tutarlı
-# görünür. "search" (öneriler ve doğrudan arama satırı) vurgu rengiyle,
-# "bookmark" (favori) da vurgu rengiyle, "history" (geçmiş) ise soluk/muted
-# renkle çizilir.
 _KIND_ICON_NAME = {"bookmark": "star", "history": "history", "search": "search"}
 _KIND_ICON_ACCENTED = {"bookmark": True, "history": False, "search": False}
 
 
 def _highlight_match(text: str, query: str) -> str:
-    """
-    Google/Chrome tarzı: satırdaki metin içinde, kullanıcının o an yazdığı
-    sorguyla eşleşen kısım KALIN, geri kalanı normal ağırlıkta gösterilir.
-    Eşleşme bulunamazsa tüm metin normal ağırlıkta (kaçışlanmış) döner.
-    Basit bir alt-dize araması (büyük/küçük harf duyarsız) yeterli; öneri
-    motorları zaten sorguyu bir yerde içeren metinler döndürüyor.
-    """
     query = (query or "").strip()
     if not query:
         return html.escape(text)
@@ -264,9 +276,6 @@ def _highlight_match(text: str, query: str) -> str:
 
 
 def _elide(text: str, font, max_width: int) -> str:
-    """Etiket genişliğini asla aşmayan, sonu "…" ile kesilen düz metin.
-    Kalınlaştırma (_highlight_match) bu kırpılmış metin ÜZERİNDE çalışır,
-    böylece hem taşma/kesilme olmaz hem de <b> etiketleri bozulmaz."""
     if max_width <= 0:
         return text
     from PyQt6.QtGui import QFontMetrics
@@ -275,20 +284,12 @@ def _elide(text: str, font, max_width: int) -> str:
 
 
 class _SuggestRow(QWidget):
-    """Öneri satırı. Satırlar setItemWidget ile listeye konulan özel
-    widget'lar olduğundan, QListWidget::item:selected / ::hover arka
-    planları satırın ARKASINDA kalıp görünmüyordu (kullanıcı ok tuşlarıyla
-    gezinirken hangi satırda olduğunu anlayamıyordu). Bu yüzden satır,
-    seçili/hover durumunu KENDİ arka planını çizerek gösterir."""
-
     def __init__(self, popup, is_primary: bool):
         super().__init__()
         self._popup = popup
         self._is_primary = is_primary
         self._selected = False
         self._hovered = False
-        # ÖNEMLİ: düz QWidget, stylesheet arka planını ancak bu öznitelikle
-        # boyar; olmadan setStyleSheet background tamamen yok sayılır.
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setObjectName("primaryRow" if is_primary else "suggestRow")
         self._restyle()
@@ -329,12 +330,6 @@ class _SuggestRow(QWidget):
 
 
 class SuggestionPopup(QWidget):
-    """
-    Adres çubuğunun hemen altına açılan, tıklanabilir/ok tuşlarıyla
-    gezilebilir öneri listesi. Odağı (focus) ASLA url_bar'dan çalmaz —
-    kullanıcı yazmaya devam edebilirken liste güncellenir.
-    """
-
     ICON_W = 18
     ROW_SPACING = 10
     ROW_MARGIN_H = 10
@@ -367,8 +362,6 @@ class SuggestionPopup(QWidget):
             QListWidget::item:hover {{ background-color: {self._colors['hover']}; }}
             QListWidget::item:selected {{ background-color: {self._colors['sel']}; }}
         """)
-        # Chrome'daki gibi satırlar birbirine yapışık (aralarında boşluk
-        # yok); tekil yuvarlatma/kenar boşluğu yalnızca dış karttan gelir.
 
         card_layout = QVBoxLayout(card)
         card_layout.setContentsMargins(0, 4, 0, 4)
@@ -379,8 +372,6 @@ class SuggestionPopup(QWidget):
         self.list_widget.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.list_widget.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.list_widget.itemClicked.connect(self._on_item_clicked)
-        # Ok tuşlarıyla gezinmede seçili satırı _SuggestRow üzerinden çiz
-        # (bkz. _SuggestRow neden yazıldı).
         self.list_widget.currentRowChanged.connect(self._sync_row_selection)
         self._rows = []
         card_layout.addWidget(self.list_widget)
@@ -392,7 +383,7 @@ class SuggestionPopup(QWidget):
         shadow.setColor(QColor(0, 0, 0, 130))
         card.setGraphicsEffect(shadow)
 
-    def _kind_icon_pixmap(self, kind: str, primary: bool) -> "QPixmap":
+    def _kind_icon_pixmap(self, kind: str, primary: bool):
         colors = self._colors
         name = _KIND_ICON_NAME.get(kind, "search")
         accented = primary or _KIND_ICON_ACCENTED.get(kind, False)
@@ -400,25 +391,11 @@ class SuggestionPopup(QWidget):
         return gem_icons.get_icon(name, color, size=16).pixmap(QSize(16, 16))
 
     def set_entries(self, entries: list, query: str = ""):
-        """entries: [{"kind":..., "title":..., "subtitle":..., "value":...,
-        "primary": bool (opsiyonel)}]. `query`, o an adres çubuğunda yazan
-        metindir; satırlardaki eşleşen kısmı KALIN göstermek için kullanılır
-        (bkz. _highlight_match) — Google/Chrome'daki öneri listesiyle aynı
-        okunabilirlik mantığı.
-
-        ÖNEMLİ: bu çağrıdan ÖNCE `position_below()` ile popup'ın gerçek
-        genişliği ayarlanmış olmalı (bkz. window.py._show_suggestions).
-        Aksi halde satırlar henüz doğru genişlik bilinmeden kurulur ve metin
-        yanlış (dar) bir alana sıkışıp kırpılır/üst üste biner.
-        """
         self.list_widget.clear()
         self._entries = []
         self._rows = []
         colors = self._colors
 
-        # Etiketlerin taşmaması için kullanılabilir metin genişliği: popup
-        # genişliği - kart kenar boşlukları - satır kenar boşlukları - ikon
-        # - ikon/metin arası boşluk - küçük bir güvenlik payı.
         popup_width = self.width() if self.width() > 40 else 380
         avail_text_w = max(
             popup_width - 8 - (2 * self.ROW_MARGIN_H) - self.ICON_W - self.ROW_SPACING - 12,
@@ -457,9 +434,6 @@ class SuggestionPopup(QWidget):
             title_lbl.setContentsMargins(0, 0, 0, 0)
             text_col.addWidget(title_lbl)
 
-            # "search" türü satırlarda (öneriler ve "ara" satırı) Google'daki
-            # gibi tek satır yeterli; favoriler/geçmişte hedefi (URL/etiket)
-            # göstermek için ikinci, soluk bir alt satır kalır.
             if e.get("subtitle") and e["kind"] != "search":
                 elided_sub = _elide(e["subtitle"], sub_font, avail_text_w)
                 sub_lbl = QLabel(elided_sub)
@@ -476,19 +450,34 @@ class SuggestionPopup(QWidget):
             self._rows.append(row)
 
         self.list_widget.setCurrentRow(-1)
-        row_h = self.list_widget.sizeHintForRow(0) if self.list_widget.count() else 0
-        total_h = min(row_h * self.list_widget.count() + 15, 360)
+        # Yükseklik TÜM satırların gerçek yüksekliğinden toplanmalı.
+        # Satır 0 her zaman altyazısız "ara" satırıdır; favori/geçmiş
+        # satırları ~11px altyazı + boşluk kadar daha yüksektir. Yalnız
+        # 0. satır yüksekliği * sayı ile çarpıldığında gerçek içerik
+        # gereğinden kısa hesaplanıyordu; yükseklik setFixedHeight ile
+        # kilitlendiği ve dikey kaydırma çubuğu KAPALI olduğu için alttaki
+        # öneriler erişilemez şekilde kırpılıyordu.
+        total_h = 15
+        for i in range(self.list_widget.count()):
+            try:
+                total_h += self.list_widget.sizeHintForRow(i)
+            except RuntimeError:
+                break
+        if self.list_widget.count():
+            total_h = min(total_h, 360)
+            if self.list_widget.count() * self.list_widget.sizeHintForRow(0) > 360:
+                # Sığmayan durumda kaydırma çubuğunu aç: kırpma yerine
+                # gezinilebilir olsun.
+                self.list_widget.setVerticalScrollBarPolicy(
+                    Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self.setFixedHeight(max(total_h, 1))
         self.adjustSize()
 
     def _sync_row_selection(self, index: int):
-        """Ok tuşlarıyla (move_selection) veya tıklamayla değişen geçerli
-        satırı, satır widget'larının kendi arka planlarına yansıtır."""
         for i, row in enumerate(self._rows):
             try:
                 row.set_selected(i == index)
             except RuntimeError:
-                # Liste clear() sonrası eski satır C++ nesnesi ölmüş olabilir.
                 continue
 
     def _on_item_clicked(self, item):

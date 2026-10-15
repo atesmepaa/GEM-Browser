@@ -21,6 +21,7 @@ import urllib.request
 import certifi
 
 from gem_browser.paths import config_path, secure_chmod
+from gem_browser.tor_vpn import urlopen_with_proxy
 
 # StevenBlack/hosts: MIT lisanslı, düzenli güncellenen, ~80.000 domain
 # içeren birleşik bir reklam/izleyici/kötü amaçlı yazılım host listesi.
@@ -93,7 +94,7 @@ def _download(url: str = SOURCE_URL) -> str:
         headers={"User-Agent": "GEM-Browser-Adblock-Updater/1.0"},
     )
     ctx = ssl.create_default_context(cafile=certifi.where())
-    with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT, context=ctx) as resp:
+    with urlopen_with_proxy(req, timeout=REQUEST_TIMEOUT, context=ctx) as resp:
         raw = resp.read()
     return raw.decode("utf-8", errors="ignore")
 

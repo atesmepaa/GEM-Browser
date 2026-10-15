@@ -136,8 +136,17 @@ class _TabPreviewPopup(QWidget):
 
         self.adjustSize()
 
-        screen = QApplication.primaryScreen()
-        geo = screen.availableGeometry() if screen else self.screen().availableGeometry()
+        # Popup'ı imlecin BULUNDUĞU ekrana göre konumlandır. Önceden
+        # primaryScreen() kullanılıyordu; ikinci bir monitöre geçildiğinde
+        # kırpma yanlış ekrana göre yapılıp popup ekran dışına/ilgisiz bir
+        # köşeye sıçrayabiliyordu.
+        try:
+            screen = QApplication.screenAt(anchor_global_pos) or self.screen()
+        except Exception:
+            screen = None
+        if screen is None:
+            screen = QApplication.primaryScreen()
+        geo = screen.availableGeometry() if screen else None
 
         if is_sidebar:
             x = anchor_global_pos.x() + 8
@@ -146,11 +155,17 @@ class _TabPreviewPopup(QWidget):
             x = anchor_global_pos.x() - self.width() // 2
             y = anchor_global_pos.y()
 
-        x = max(geo.left() + 4, min(x, geo.right() - self.width() - 4))
-        if y + self.height() > geo.bottom():
-            y = anchor_global_pos.y() - self.height() - 40
+        if geo is not None:
+            x = max(geo.left() + 4, min(x, geo.right() - self.width() - 4))
+            # Alt kenar da KIRPILIYOR: yalnız bir kez yukarı kaydırmak
+            # sığmayan durumlarda (uzun başlık, büyük önizleme) taşma
+            # kalıyordu.
+            y = max(geo.top() + 4, min(y, geo.bottom() - self.height() - 4))
 
-        self.move(max(0, x), max(0, y))
+        # Negatif koordinatlı ekran kurulumlarında (örn. soldaki monitör
+        # -1920'de) max(0, …) kırpma pencereni ekran dışına taşıyordu.
+        self.move(x if geo is not None else max(0, x),
+                  y if geo is not None else max(0, y))
         self.show()
 
 
@@ -361,7 +376,11 @@ class ProgressTabBar(QTabBar):
             pct = self.progress_map.get(widget)
             if pct is not None:
                 rect = self.tabRect(index)
-                bar_y = rect.bottom() - bar_height
+                # +1 şart: QRect.bottom() DAHİLİDİR (y + h - 1). +1
+                # olmadan çubuk sekmenin son satırını boyamıyor ve bir
+                # piksel yukarıda "yüzüyor"du. Yan sütundaki
+                # _SidebarTabRow.paintEvent zaten doğru olan +1'i kullanıyor.
+                bar_y = rect.bottom() - bar_height + 1
                 bar_width = max(2, int(rect.width() * (pct / 100.0)))
                 painter.fillRect(rect.x(), bar_y, bar_width, bar_height, bar_color)
         painter.end()
@@ -374,7 +393,14 @@ class _CollapsibleSidebar(QScrollArea):
         self.setFrameShape(QFrame.Shape.NoFrame)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
 
-        self._expanded_width = 230
+        # Sidebarın AÇIK haldeki genişliği. 230 px'ten önce %60'ına (138),
+        # sonra kullanıcı isteğiyle yaklaşık %20 daha büyütüldü
+        # (138 × 1.2 ≈ 166). İçerik widget'ının minimum genişliği (window.py
+        # _sidebar_content.setMinimumWidth) ve alt ikon dock'unun sığdığı
+        # en küçük değer BUNUNLA aynı olmalı; aksi halde içerik viewport
+        # dışına taşar ve yatay kaydırma çubuğu kapalı olduğu için
+        # kırpılır.
+        self._expanded_width = 166
         self._collapsed_width = 10
         self._pinned = False  # sabitlenince hover'a bağlı açılma/kapanma durur
         self.setFixedWidth(self._collapsed_width)
@@ -557,24 +583,34 @@ class _SidebarTabRow(QWidget):
 
 
 class BookmarkDialog(QDialog):
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, name="", url="", editing=False):
         super().__init__(parent)
         lang = parent.lang if parent else "tr"
-        self.setWindowTitle("Favori Ekle" if lang == "tr" else "Add Bookmark")
+        # editing=True: yeni sekmedeki kalem (düzenle) düğmesi için
+        # mevcut kayıtla doldurulup "Kaydet" butonu gösterilir.
+        if editing:
+            self.setWindowTitle("Favoriyi Düzenle" if lang == "tr" else "Edit Bookmark")
+        else:
+            self.setWindowTitle("Favori Ekle" if lang == "tr" else "Add Bookmark")
         self.resize(320, 160)
         layout = QVBoxLayout(self)
 
-        self.name_input = QLineEdit()
+        self.name_input = QLineEdit(name)
         self.name_input.setPlaceholderText("Site Adı" if lang == "tr" else "Site Name")
         layout.addWidget(self.name_input)
 
-        self.url_input = QLineEdit()
+        self.url_input = QLineEdit(url)
         self.url_input.setPlaceholderText("URL (örn: https://...)" if lang == "tr" else "URL (e.g. https://...)")
         layout.addWidget(self.url_input)
 
         btn_layout = QHBoxLayout()
-        add_btn = QPushButton("Ekle" if lang == "tr" else "Add")
+        if editing:
+            ok_text = "Kaydet" if lang == "tr" else "Save"
+        else:
+            ok_text = "Ekle" if lang == "tr" else "Add"
+        add_btn = QPushButton(ok_text)
         add_btn.clicked.connect(self.accept)
+        add_btn.setDefault(True)
         cancel_btn = QPushButton("İptal" if lang == "tr" else "Cancel")
         cancel_btn.clicked.connect(self.reject)
 
@@ -643,6 +679,18 @@ class TabSearchDialog(QDialog):
         for i in range(self.list_widget.count()):
             item = self.list_widget.item(i)
             item.setHidden(bool(text) and text not in item.text().lower())
+        # Seçim gizli satırda kalırsa Enter çalışmaz ("hiçbir şey olmadı"
+        # görünümü) çünkü _activate_current gizli öğeyi yok sayıyor.
+        # Eşleşen İLK görünür satıra taşı.
+        current = self.list_widget.currentItem()
+        if current is None or current.isHidden():
+            for i in range(self.list_widget.count()):
+                item = self.list_widget.item(i)
+                if not item.isHidden():
+                    self.list_widget.setCurrentRow(i)
+                    break
+            else:
+                self.list_widget.setCurrentRow(-1)  # eşleşme yok
 
     def _activate_current(self):
         item = self.list_widget.currentItem()

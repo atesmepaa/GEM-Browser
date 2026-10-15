@@ -10,6 +10,8 @@ her yerde tutarlı kalıyor ve "Varsayılana Döndür" tek bir yerde
 (BrowserSettings.current["accent_color"] = "") yönetiliyor.
 """
 
+import re
+
 DEFAULT_ACCENT_DARK = "#3daee9"
 DEFAULT_ACCENT_LIGHT = "#0078d7"
 
@@ -30,14 +32,20 @@ def get_accent_color(settings_dict: dict) -> str:
     return default_accent_for_theme(settings_dict.get("ui_theme", "dark"))
 
 
+_HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+
+
 def is_valid_hex_color(value: str) -> bool:
-    if not value or not value.startswith("#") or len(value) != 7:
-        return False
-    try:
-        int(value[1:], 16)
-        return True
-    except ValueError:
-        return False
+    """Tam olarak #rrggbb biçiminde mi?
+
+    int(value[1:], 16) üzerinden doğrulama YETERSİZDİ: Python 3.6+'da
+    int() rakam ayırıcı olarak alt çizgiyi kabul eder, bu yüzden
+    "#12_456" (uzunluk 7, '#' ile başlıyor) geçerli sayılıyordu. Ayar
+    kabul edildikten sonra _rgb() "int('_4', 16)" üzerinde patlıyor ve
+    lighten()/to_rgba()/readable_text_color() sessizce varsayılanlara
+    düşüyordu — vurgu rengi arayüzün farklı yerlerinde tutarsız
+    görünüyordu."""
+    return bool(value) and bool(_HEX_COLOR_RE.match(value))
 
 
 # Geri uyumluluk / modül içi kullanım için.

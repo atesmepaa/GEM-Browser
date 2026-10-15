@@ -27,8 +27,8 @@ SESSION_FILE = config_path("gem_session.json")
 
 def save_session(urls: list) -> None:
     try:
-        with open(SESSION_FILE, "w", encoding="utf-8") as f:
-            json.dump({"tabs": urls}, f, indent=2, ensure_ascii=False)
+        from gem_browser.paths import atomic_write_text
+        atomic_write_text(SESSION_FILE, json.dumps({"tabs": urls}, indent=2, ensure_ascii=False))
         secure_chmod(SESSION_FILE)
     except Exception:
         pass

@@ -10,15 +10,7 @@ from cryptography.fernet import Fernet, InvalidToken
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 
-from PyQt6.QtWidgets import (
-    QDialog, QVBoxLayout, QHBoxLayout, QTableWidget, QTableWidgetItem,
-    QPushButton, QInputDialog, QFileDialog, QHeaderView, QMenu,
-    QLineEdit, QLabel
-)
-from PyQt6.QtCore import Qt
-from PyQt6.QtGui import QAction
-from gem_browser.settings import BrowserSettings
-from gem_browser.modern_popup import show_modern_info, show_modern_confirm
+from PyQt6.QtWidgets import QDialog, QVBoxLayout, QHBoxLayout, QPushButton, QLineEdit, QLabel
 from gem_browser.paths import config_path, secure_chmod
 
 DB_FILE = config_path("gem_passwords.db")
@@ -48,6 +40,41 @@ class CorruptVault(Exception):
 def vault_exists() -> bool:
     """Daha önce bir ana parola ile kasa oluşturulmuş mu?"""
     return os.path.exists(META_FILE)
+
+
+def _db_has_entries() -> bool:
+    """META_FILE yokken çağrılır: veritabanı dosyasında kayıt var mı?
+
+    Erişilemeyen/bozuk dosyada False döner — bu durumda zaten
+    PasswordVault.__init__ içindeki _init_db normal akışta sorunu
+    gösterecektir; buradaki amaç YANLIŞLIKLA "ilk kurulum" sanıp
+    yeni anahtar üretmemek."""
+    if not os.path.exists(DB_FILE):
+        return False
+    conn = None
+    try:
+        conn = sqlite3.connect(DB_FILE)
+        row = conn.execute("SELECT 1 FROM passwords LIMIT 1").fetchone()
+        return row is not None
+    except Exception:
+        # Tablo yoksa/bozuksa "kayıt yok" say: kullanıcıya meta uyarısı
+        # yerine normal ilk-kurulum akışı gösterilsin.
+        return False
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def vault_needs_meta_restore() -> bool:
+    """Kasa verisi var ama şifreleme meta dosyası yok.
+
+    window.py bunu kasa açılmadan ÖNCE sorar: aksi halde kullanıcıya
+    "ana parola belirle" (ilk kurulum) ekranı gösterilir, parolayı
+    girer ve o an öğrenir ki kayıtları çözülemiyor."""
+    return not os.path.exists(META_FILE) and _db_has_entries()
 
 
 def _derive_key(master_password: str, salt: bytes) -> bytes:
@@ -116,6 +143,25 @@ class PasswordVault:
                 # CorruptVault olarak yeniden fırlat.
                 raise CorruptVault(str(exc)) from exc
         else:
+            # META YOK AMA VERİ TABANI VAR: kasa zaten kurulmuş demektir.
+            # Bu durum META_FILE'ın silinmesi, kısmi geri yükleme ya da
+            # yalnız .db dosyasını yedekleyen kullanıcıyla oluşur (modül
+            # docstring'i bu senaryoyu açıkça öngörüyordu).
+            #
+            # ÖNCE bu dalda yeni salt/anahtar üretip meta'yı ÜSTÜNE
+            # yazmak sessiz ve GERİ DÖNÜŞSÜZ bir veri kaybıydı: aynı
+            # tablodaki mevcut satırların hepsi çözülemez olup "Error"
+            # olarak görünüyor, sonradan eklenenler eski meta geri
+            # konulsa bile kurtarılamıyordu. Bunun yerine durup kullanıcıya
+            # "meta dosyasını geri koy" demesi gerekiyor.
+            if _db_has_entries():
+                raise CorruptVault(
+                    "Kasa verisi (%s) mevcut ama şifreleme meta dosyası "
+                    "(%s) bulunamadı. Kayıtlarınızın şifresi ÇÖZÜLEMEZ; lütfen "
+                    "meta dosyasını geri yükleyin (yedek klasörü: %s). Yeni bir "
+                    "kasa oluşturulmadı, mevcut kayıtlarınıza dokunulmadı."
+                    % (DB_FILE, META_FILE, os.path.dirname(META_FILE) or ".")
+                )
             # İlk kurulum: yeni salt üret, canary'i şifreleyip kaydet.
             salt = secrets.token_bytes(16)
             key = _derive_key(master_password, salt)
@@ -141,17 +187,38 @@ class PasswordVault:
         self.conn.commit()
         secure_chmod(DB_FILE)
 
+    def close(self):
+        """Kasa kilitlenirken veya pencere kapanırken SQLite bağlantısını kapatır."""
+        conn = getattr(self, "conn", None)
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            self.conn = None
+            self.cursor = None
+
+    def _decrypt_row(self, row) -> dict:
+        try:
+            decrypted_pwd = self.cipher.decrypt(row[3].encode()).decode()
+        except Exception:
+            # bozuk/eski kayıt: satırı düşürmek yerine maskeli göster
+            decrypted_pwd = "Error"
+        return {"id": row[0], "site": row[1], "username": row[2], "password": decrypted_pwd}
+
     def get_all_entries(self):
         self.cursor.execute("SELECT id, site, username, password FROM passwords")
         rows = self.cursor.fetchall()
-        entries = []
-        for row in rows:
-            try:
-                decrypted_pwd = self.cipher.decrypt(row[3].encode()).decode()
-            except:
-                decrypted_pwd = "Error"
-            entries.append({"id": row[0], "site": row[1], "username": row[2], "password": decrypted_pwd})
-        return entries
+        return [self._decrypt_row(row) for row in rows]
+
+    def get_entry_by_id(self, entry_id: int):
+        """Tek bir kaydın şifresini çözerek döndürür (gem://passwords 'Göster' için)."""
+        self.cursor.execute(
+            "SELECT id, site, username, password FROM passwords WHERE id = ?",
+            (int(entry_id),),
+        )
+        row = self.cursor.fetchone()
+        return self._decrypt_row(row) if row is not None else None
 
     def add_entry(self, site, username, password):
         encrypted_pwd = self.cipher.encrypt(password.encode()).decode()
@@ -191,30 +258,53 @@ class PasswordVault:
 
     @staticmethod
     def _netloc(value: str) -> str:
-        """'site' alanını (şema olsun olmasın) normalize edilmiş bir domain'e çevirir."""
+        """'site' alanını (şema olsun olmasın) normalize edilmiş bir domain'e çevirir.
+
+        `.hostname` KULLANILIR, `.netloc` DEĞİL: netloc KULLANICI BİLGİSİNİ
+        (userinfo) de içerir. "https://alice:pw@example.com/login" için netloc
+        "alice:pw@example.com" idi ve split(':')[0] ile "alice" dönüyordu —
+        hem example.com kaydı bulunamıyordu (autofill sessizce çalışmıyor)
+        hem de "alice" adlı bir kayıt TAMAMEN İLGİŞSİZ bir origin'de
+        doldurulabiliyordu. `.hostname` userinfo'yu düşürür, IPv6
+        köşeli parantezlerini açar ve host'u küçük harfe indirir."""
         value = (value or "").strip().lower()
         if not value:
             return ""
         if "://" not in value:
             value = "https://" + value
-        netloc = urlparse(value).netloc
-        return netloc.split(":")[0] if netloc else value
+        host = urlparse(value).hostname or ""
+        return host.lower()
+
+    def get_all_credentials_for_url(self, url) -> list:
+        """Host'a uyan TÜM kayıtlar (çoklu hesap seçici için).
+        Performans: tüm tablonun şifresini çözmek yerine yalnızca host
+        eşleşen satırların şifresi çözülür."""
+        target = self._netloc(url)
+        if not target:
+            return []
+        self.cursor.execute("SELECT id, site, username, password FROM passwords")
+        out = []
+        for row in self.cursor.fetchall():
+            if self._netloc(row[1]) == target:
+                out.append(self._decrypt_row(row))
+        return out
 
     def get_credentials_for_url(self, url):
         """
         Kayıtlı 'site' alanı ile ziyaret edilen sayfanın domain'ini birebir
-        (tam host) karşılaştırır. Alt-domain eşleşmesi BİLER yapılır:
+        (tam host) karşılaştırır. Alt-domain eşleşmesi BİLEREK yapılmaz:
         "example.com" kaydı, "evil.example.com" adresine otomatik
         doldurulmaz — eski endswith() yaklaşımı, ele geçirilmiş/low-trust bir
         alt-domain'in ana domainin şifresini süzmesine izin veriyordu (ana
         tarayıcıların hepsi tam host eşleştirmesi yapar).
         """
-        target = self._netloc(urlparse(url).netloc or url)
+        target = self._netloc(url)
         if not target:
             return None
-        for entry in self.get_all_entries():
-            if self._netloc(entry.get("site", "")) == target:
-                return entry
+        self.cursor.execute("SELECT id, site, username, password FROM passwords")
+        for row in self.cursor.fetchall():
+            if self._netloc(row[1]) == target:
+                return self._decrypt_row(row)
         return None
 
 
@@ -249,9 +339,9 @@ class MasterPasswordDialog(QDialog):
 
         if create:
             info = ("Şifre yöneticinizi korumak için bir ana parola belirleyin.\n"
-                     "Bu parolayı unutursanız kayıtlı şifreleriniz kurtarılamaz.") if lang == "tr" else \
-                    ("Set a master password to protect your password manager.\n"
-                     "If you forget it, saved passwords cannot be recovered.")
+                    "Bu parolayı unutursanız kayıtlı şifreleriniz kurtarılamaz.") if lang == "tr" else \
+                   ("Set a master password to protect your password manager.\n"
+                    "If you forget it, saved passwords cannot be recovered.")
         else:
             info = "Şifre yöneticisinin kilidini açmak için ana parolanızı girin:" if lang == "tr" \
                 else "Enter your master password to unlock the password manager:"
@@ -311,270 +401,91 @@ class MasterPasswordDialog(QDialog):
         return self._password
 
 
-class PasswordManagerDialog(QDialog):
-    def __init__(self, vault: "PasswordVault", parent=None):
-        super().__init__(parent)
-        self.settings = BrowserSettings().current
-        self.lang = self.settings.get("language", "tr")
-        self.vault = vault
-        
-        self.setWindowTitle("Şifre Yöneticisi" if self.lang == "tr" else "Password Manager")
-        self.resize(650, 400)
-        self.setStyleSheet("QDialog { background-color: #1a1a1a; color: #ffffff; } QTableWidget { background-color: #242424; color: #ffffff; border: 1px solid #333333; } QHeaderView::section { background-color: #2a2a2a; color: #3daee9; padding: 4px; border: 1px solid #333333; } QPushButton { background-color: #2a2a2a; color: #ffffff; border: 1px solid #333333; padding: 6px 12px; border-radius: 4px; } QPushButton:hover { background-color: #3b3b3b; border: 1px solid #3daee9; } QMenu { background-color: #242424; color: #ffffff; border: 1px solid #333333; } QMenu::item:selected { background-color: #3daee9; }")
+# ---------------------------------------------------------------------------
+# CSV içe / dışa aktarma
+#
+# Bu yardımcılar eskiden PasswordManagerDialog'ın içindeydi; dialog
+# kaldırılıp aynı işlev gem://passwords iç sayfasına taşındığı için
+# Python tarafında modül düzeyine alındı (kasa mantığına bağlı, UI'dan bağımsız).
+# ---------------------------------------------------------------------------
 
-        # NOT: Qt QWidget.zaten bir layout() metodu sağlar; self.layout'a
-        # yazmak onu gölgeler. Qt'nin kendi metoduyla çakışmasın diye
-        # main_layout kullanılıyor.
-        self.main_layout = QVBoxLayout(self)
-        self.table = QTableWidget(0, 3)
-        headers = ["Site / Domain", "Kullanıcı Adı", "Şifre"] if self.lang == "tr" else ["Site / Domain", "Username", "Password"]
-        self.table.setHorizontalHeaderLabels(headers)
-        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
-        self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-        self.table.customContextMenuRequested.connect(self._show_context_menu)
-        self._populating = False
-        self.table.itemChanged.connect(self._on_item_changed)
-        self.main_layout.addWidget(self.table)
+CSV_HEADERS_TR = ("site", "username", "password")
 
-        btn_layout = QHBoxLayout()
-        self.btn_add = QPushButton("Yeni Ekle" if self.lang == "tr" else "Add New")
-        self.btn_add.clicked.connect(self.add_password)
-        self.btn_del = QPushButton("Seçileni Sil" if self.lang == "tr" else "Delete Selected")
-        self.btn_del.clicked.connect(self.delete_password)
-        self.btn_import = QPushButton("CSV İçe Aktar" if self.lang == "tr" else "Import CSV")
-        self.btn_import.clicked.connect(self.import_csv)
-        self.btn_export = QPushButton("CSV Dışa Aktar" if self.lang == "tr" else "Export CSV")
-        self.btn_export.clicked.connect(self.export_csv)
+# Excel / LibreOffice / Google Sheets bir hücreyi FORMÜL olarak değerlendirir
+# ve baştaki = + - @ (ayrıca TAB/CR) karakterlerini tetikleyici sayar.
+# Alanlar keyfi web içeriğinden geliyor (kayıt, kullanıcının gezdiği herhangi
+# bir siteden gelir), dolayısıyla dışa aktarılan "normal görünen" CSV
+# kullanıcı Excel'de açtığında =IMPORTXML(... ) gibi bir yükün çalışmasına
+# ve kalan kasanın saldırgana sızmasına yol açabilirdi.
+_CSV_FORMULA_TRIGGERS = ("=", "+", "-", "@", "\t", "\r")
 
-        btn_layout.addWidget(self.btn_add)
-        btn_layout.addWidget(self.btn_del)
-        btn_layout.addStretch()
-        btn_layout.addWidget(self.btn_import)
-        btn_layout.addWidget(self.btn_export)
-        self.main_layout.addLayout(btn_layout)
-        self.refresh_table()
 
-    def refresh_table(self):
-        # itemChanged, setItem() çağrıları sırasında da tetiklenir; bu
-        # programatik doldurmayı kullanıcı düzenlemesiyle karıştırmamak
-        # için _populating bayrağıyla bastırılıyor.
-        self._populating = True
-        self.table.setRowCount(0)
-        self.entries = self.vault.get_all_entries()
-        display_entries = self.entries[:500]
-        self.table.setRowCount(len(display_entries))
-        for i, entry in enumerate(display_entries):
-            pwd_item = QTableWidgetItem("********")
-            # Şifre sütunu asla gerçek değeri göstermiyor (sadece maske);
-            # buraya doğrudan yazmak anlamsız olurdu, bu yüzden düzenleme
-            # devre dışı — şifre değiştirme sağ tık menüsündeki ayrı,
-            # ana parola onaylı akıştan yapılır.
-            pwd_item.setFlags(pwd_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+def _csv_safe(value: str) -> str:
+    """CSV hücresini formül enjeksiyonuna karşı etkisizleştirir.
 
-            self.table.setItem(i, 0, QTableWidgetItem(entry["site"]))
-            self.table.setItem(i, 1, QTableWidgetItem(entry["username"]))
-            self.table.setItem(i, 2, pwd_item)
-        self._populating = False
+    OWASP önerisi: hücre başı bir formül tetikleyicisiyle başlıyorsa tek
+    tırnak (') eklenir — Excel/LibreOffice bunu metin işareti olarak
+    yorumlar, hücre içeriği GÖRÜNTÜDE AYNEN korunur."""
+    text = "" if value is None else str(value)
+    if text.startswith(_CSV_FORMULA_TRIGGERS):
+        return "'" + text
+    return text
 
-    def _on_item_changed(self, item):
-        """
-        Kullanıcı Site/Domain ya da Kullanıcı Adı hücresini doğrudan
-        tabloda düzenleyip Enter'a bastığında (veya hücreden çıktığında)
-        tetiklenir. Değişikliği kalıcı kılmadan önce ana parolayı tekrar
-        sorar; onaylanmazsa hücre eski değerine geri döner.
-        """
-        if self._populating:
-            return
 
-        row, col = item.row(), item.column()
-        if row >= len(self.entries) or col not in (0, 1):
-            return
+def _csv_restore(value: str) -> str:
+    """_csv_safe'in eklediği tek tırnağı, YALNIZCA dışa aktarımın
+    işaretlediği yerden geri alır.
 
-        entry = self.entries[row]
-        field = "site" if col == 0 else "username"
-        old_value = entry[field]
-        new_value = item.text()
-        if new_value == old_value:
-            return
+    Koşullu olmanın nedeni: "'hello" gibi GERÇEKTEN tırnakla başlayan bir
+    değeri bozmamak. Yalnız tırnak + formül tetikleyicisi düzeni, dışa
+    aktarımın ürettiği tek örüntüdür, dolayısıyla gidiş-dönüş birebir."""
+    text = "" if value is None else str(value)
+    if text.startswith("'") and text[1:2] in _CSV_FORMULA_TRIGGERS:
+        return text[1:]
+    return text
 
-        if not self._confirm_master_password():
-            self._populating = True
-            item.setText(old_value)
-            self._populating = False
-            msg = "Değişiklik iptal edildi." if self.lang == "tr" else "Change cancelled."
-            show_modern_info(self, msg, lang=self.lang)
-            return
 
-        self.vault.update_entry(entry["id"], **{field: new_value})
-        self.refresh_table()
+def import_csv_entries(vault, path: str) -> int:
+    """CSV'yi kasaya yazar, eklenen kayıt sayısını döndürür.
 
-    def _confirm_master_password(self, attempts: int = 3) -> bool:
-        """
-        Hassas bir değişikliği (site/kullanıcı adı/şifre) kaydetmeden önce
-        ana parolayı yeniden ister. Kasa zaten açık olsa bile bu ekstra
-        doğrulama, ekranı açık bırakılmış bir Şifre Yöneticisi'nin başkası
-        tarafından kayıtları sessizce değiştirmesini zorlaştırır.
-        """
-        title = "Ana Parolayı Onayla" if self.lang == "tr" else "Confirm Master Password"
-        for _ in range(attempts):
-            dlg = MasterPasswordDialog(mode="unlock", lang=self.lang, parent=self)
-            dlg.setWindowTitle(title)
-            if dlg.exec() != QDialog.DialogCode.Accepted:
-                return False
-            if verify_master_password(dlg.get_password()):
-                return True
-            msg = "Yanlış ana parola." if self.lang == "tr" else "Wrong master password."
-            show_modern_info(self, msg, lang=self.lang, warning=True)
-        return False
+    encoding='utf-8-sig': Chrome/Brave dışa aktarımları UTF-8 BOM ile
+    başlar; düz 'utf-8' bu BOM'u ilk sütun adının başına ekleyip o sütunu
+    bulunamaz hâle getiriyordu.
+    """
+    batch = []
+    with open(path, "r", encoding="utf-8-sig", newline="") as f:
+        for row in csv.DictReader(f):
+            # Farklı tarayıcılar farklı sütun adları kullanır:
+            #   GEM:  site, username, password
+            #   Chrome/Brave/Edge: name, url, username, password, note
+            site = _csv_restore(row.get("url") or row.get("site") or row.get("name") or "").strip()
+            user = _csv_restore(row.get("username") or row.get("login")
+                                or row.get("login_username") or "").strip()
+            # Parola .strip() EDİLMEZ: boşluk geçerli bir parola
+            # karakteridir ve sıyırma onu sessizce değiştiriyordu.
+            pwd = _csv_restore(row.get("password") or row.get("login_password") or "")
+            if site and user:
+                batch.append((site, user, pwd))
+    if batch:
+        vault.add_entries_bulk(batch)
+    return len(batch)
 
-    def _show_context_menu(self, position):
-        row = self.table.currentRow()
-        if row >= 0:
-            menu = QMenu(self)
-            txt = "👁 Şifreyi Göster" if self.lang == "tr" else "👁 Show Password"
-            show_pwd_action = QAction(txt, self)
-            show_pwd_action.triggered.connect(lambda: self._reveal_password(row))
-            menu.addAction(show_pwd_action)
 
-            change_txt = "🔑 Şifreyi Değiştir" if self.lang == "tr" else "🔑 Change Password"
-            change_pwd_action = QAction(change_txt, self)
-            change_pwd_action.triggered.connect(lambda: self._change_password(row))
-            menu.addAction(change_pwd_action)
+def export_csv_entries(vault, path: str) -> int:
+    """Kasadaki tüm kayıtları DÜZ METİN CSV'ye yazar, satır sayısını döner.
 
-            menu.exec(self.table.viewport().mapToGlobal(position))
-
-    def _reveal_password(self, row):
-        if not (0 <= row < len(self.entries)):
-            return
-        # Ekranı açık bırakılmış bir Şifre Yöneticisi'nin yanından geçen biri
-        # doğrudan sağ tık > "Şifreyi Göster" ile şifreyi görebiliyordu; artık
-        # site/kullanıcı adı değişikliği ve şifre değiştirmeyle aynı ekstra
-        # onayı (ana parolayı tekrar isteme) gerektiriyor.
-        if not self._confirm_master_password():
-            return
-        entry = self.entries[row]
-        # Pencere başlığı olarak sadece site adını kullanıyoruz; "Şifre
-        # Detayı — çok-uzun-bir-domain.com" gibi uzun başlıklar bazı
-        # pencere yöneticilerinde kesilip anlaşılmaz hale geliyordu.
-        title = entry["site"] or ("Şifre Detayı" if self.lang == "tr" else "Password Details")
-        u_txt = "Kullanıcı Adı" if self.lang == "tr" else "Username"
-        p_txt = "Şifre" if self.lang == "tr" else "Password"
-        show_modern_info(self, f"{u_txt}: {entry['username']}\n{p_txt}: {entry['password']}", title=title, lang=self.lang)
-
-    def _change_password(self, row):
-        if not (0 <= row < len(self.entries)):
-            return
-        if not self._confirm_master_password():
-            return
-        p_txt = "Yeni Şifre:" if self.lang == "tr" else "New Password:"
-        new_pwd, ok = QInputDialog.getText(
-            self, "Şifreyi Değiştir" if self.lang == "tr" else "Change Password", p_txt,
-            QLineEdit.EchoMode.Password
-        )
-        if ok and new_pwd:
-            self.vault.update_entry(self.entries[row]["id"], password=new_pwd)
-            self.refresh_table()
-
-    def add_password(self):
-        site, ok1 = QInputDialog.getText(self, "Ekle" if self.lang == "tr" else "Add", "Site:")
-        if ok1 and site:
-            u_txt = "Kullanıcı Adı:" if self.lang == "tr" else "Username:"
-            user, ok2 = QInputDialog.getText(self, "Ekle" if self.lang == "tr" else "Add", u_txt)
-            if ok2 and user:
-                p_txt = "Şifre:" if self.lang == "tr" else "Password:"
-                # ÖNEMLİ: echo modu belirtilmezse QInputDialog varsayılan olarak
-                # düz metin (Normal) gösterir; şifre yazılırken ekranda açıkça
-                # görünür hale gelirdi. Password echo modu ile maskeleniyor.
-                pwd, ok3 = QInputDialog.getText(
-                    self, "Ekle" if self.lang == "tr" else "Add", p_txt,
-                    QLineEdit.EchoMode.Password
-                )
-                if ok3 and pwd:
-                    self.vault.add_entry(site, user, pwd)
-                    self.refresh_table()
-
-    def delete_password(self):
-        row = self.table.currentRow()
-        if row >= 0:
-            self.vault.remove_entry(self.entries[row]["id"])
-            self.refresh_table()
-
-    def export_csv(self):
-        # CSV, şifreleri DÜZ METİN olarak diske yazar (kasadaki gibi
-        # şifrelenmiş değil) — kullanıcı bunu bilmeden bir CSV'yi bulut
-        # yedeğine/e-postaya/paylaşılan bir klasöre koyabilir. Bu yüzden
-        # dosya oluşturulmadan önce ne olduğunu açıkça belirten, "danger"
-        # (kırmızı) bir onay isteniyor; ayrıca ana parola da tekrar
-        # sorulup doğrulanıyor — kasa açık bırakılmışsa bile rastgele
-        # birinin tüm şifreleri tek CSV dosyası halinde dışa aktarmasını
-        # zorlaştırır.
-        warn = (
-            "Bu dosya TÜM şifrelerinizi ŞİFRELENMEMİŞ (düz metin) olarak "
-            "içerecek. Bulut yedeği, e-posta veya paylaşılan bir klasöre "
-            "koymayın. Yine de devam etmek istiyor musunuz?"
-        ) if self.lang == "tr" else (
-            "This file will contain ALL your passwords UNENCRYPTED "
-            "(plain text). Do not put it in a cloud backup, email, or a "
-            "shared folder. Do you still want to continue?"
-        )
-        title = "Şifreler Şifrelenmemiş Olacak" if self.lang == "tr" else "Passwords Will Be Unencrypted"
-        if not show_modern_confirm(self, warn, title=title, lang=self.lang, danger=True):
-            return
-        if not self._confirm_master_password():
-            return
-
-        path, _ = QFileDialog.getSaveFileName(self, "CSV Olarak Kaydet" if self.lang == "tr" else "Save as CSV", "", "CSV Files (*.csv)")
-        if path:
-            with open(path, 'w', newline='', encoding='utf-8') as f:
-                writer = csv.writer(f)
-                writer.writerow(["site", "username", "password"])
-                for entry in self.entries:
-                    writer.writerow([entry["site"], entry["username"], entry["password"]])
-            secure_chmod(path)
-            done = "Dışa aktarma tamamlandı. Bu dosyayı güvenli bir yerde saklayın." if self.lang == "tr" \
-                else "Export complete. Keep this file somewhere secure."
-            show_modern_info(self, done, lang=self.lang, warning=True)
-
-    def import_csv(self):
-        path, _ = QFileDialog.getOpenFileName(self, "CSV Seç" if self.lang == "tr" else "Select CSV", "", "CSV Files (*.csv)")
-        if not path:
-            return
-
-        batch_data = []
-        try:
-            # encoding='utf-8-sig': Chrome/Brave'in dışa aktardığı CSV
-            # dosyaları genelde bir UTF-8 BOM ile başlar; düz 'utf-8' bu
-            # BOM'u ilk sütun adının (ör. "name") başına eklenmiş bir
-            # karakter olarak bırakıp o sütunun hiç bulunamamasına yol
-            # açıyordu.
-            with open(path, 'r', encoding='utf-8-sig', newline='') as f:
-                for row in csv.DictReader(f):
-                    # Farklı tarayıcılar farklı sütun adları kullanır:
-                    # GEM'in kendi dışa aktarımı: "site", "username", "password"
-                    # Chrome/Brave/Edge dışa aktarımı: "name", "url", "username", "password", "note"
-                    # "url" tercih edilir (tam login adresini içerir; domain
-                    # eşleştirmesi get_credentials_for_url() içinde zaten
-                    # normalize ediliyor), yoksa "site"/"name"'e düşülür.
-                    site = (row.get("url") or row.get("site") or row.get("name") or "").strip()
-                    user = (row.get("username") or row.get("login") or row.get("login_username") or "").strip()
-                    pwd = (row.get("password") or row.get("login_password") or "").strip()
-                    if site and user:
-                        batch_data.append((site, user, pwd))
-        except Exception:
-            err = "CSV dosyası okunamadı." if self.lang == "tr" else "Could not read the CSV file."
-            show_modern_info(self, err, lang=self.lang, warning=True)
-            return
-
-        if batch_data:
-            self.vault.add_entries_bulk(batch_data)
-            self.refresh_table()
-            done = (f"{len(batch_data)} şifre içe aktarıldı." if self.lang == "tr"
-                    else f"{len(batch_data)} passwords imported.")
-            show_modern_info(self, done, lang=self.lang)
-        else:
-            empty = (
-                "CSV dosyasında içe aktarılabilecek geçerli bir kayıt bulunamadı."
-                if self.lang == "tr" else
-                "No valid entries were found in the CSV file to import."
-            )
-            show_modern_info(self, empty, lang=self.lang, warning=True)
+    Güvenlik: dosya DÜZ METİN tüm parolaları içerdiği için 0600 izinle
+    oluşturulur (yazma tamamlanınca chmod etmek, yazma süresince
+    dünya-okunur kalan bir dosya bırakıyordu) ve her hücre formül
+    enjeksiyonuna karşı _csv_safe ile etkisizleştirilir."""
+    entries = vault.get_all_entries()
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f)
+        writer.writerow(CSV_HEADERS_TR)
+        for entry in entries:
+            writer.writerow([_csv_safe(entry.get("site", "")),
+                             _csv_safe(entry.get("username", "")),
+                             _csv_safe(entry.get("password", ""))])
+    secure_chmod(path)
+    return len(entries)

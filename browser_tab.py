@@ -1,8 +1,22 @@
-from PyQt6.QtWidgets import QWidget, QVBoxLayout, QLabel, QHBoxLayout, QPushButton, QLineEdit, QDialog, QGraphicsDropShadowEffect, QApplication
+import base64
+import json
+import os
+import secrets
+import tempfile
+import time
+from urllib.parse import unquote
+
+from PyQt6.QtWidgets import QWidget, QVBoxLayout, QLabel, QHBoxLayout, QPushButton, QLineEdit, QDialog, QGraphicsDropShadowEffect, QApplication, QMenu
 from PyQt6.QtWebEngineWidgets import QWebEngineView
-from PyQt6.QtWebEngineCore import QWebEnginePage
-from PyQt6.QtCore import QUrl, pyqtSignal, Qt, QTimer, QEvent
-from PyQt6.QtGui import QIcon, QPixmap, QColor, QDesktopServices
+from PyQt6.QtWebEngineCore import QWebEnginePage, QWebEngineScript, QWebEngineSettings
+from PyQt6.QtCore import QUrl, pyqtSignal, Qt, QTimer, QEvent, QThread
+from PyQt6.QtGui import QIcon, QPixmap, QColor, QImage, QGuiApplication
+
+from gem_browser.permissions import PermissionPopup
+from gem_browser import theme as gem_theme
+from gem_browser import pdf_viewer
+from gem_browser import internal_pages as gem_internal_pages
+from gem_browser import downloads as gem_downloads
 
 # Web/iç şemalar: bunlar tarayıcı içinde işlenir. Bu listede OLMAYAN bir
 # şema (spotify://, mailto:, tg://, zoommtg:// vb.) harici protokoldür ve
@@ -12,15 +26,109 @@ from PyQt6.QtGui import QIcon, QPixmap, QColor, QDesktopServices
 _WEB_SCHEMES = (
     "http", "https", "file", "about", "data", "blob", "view-source",
     "javascript", "gemaction", "chrome", "qrc",
+    # gem:// iç sayfaları (Ayarlar/İndirmeler/Geçmiş/Şifreler). Bunlar
+    # tarayıcı içinde işlenir; "harici protokol" akışına düşmemeleri şart.
+    gem_internal_pages.SCHEME,
 )
-
-from gem_browser.permissions import PermissionPopup
-from gem_browser import theme as gem_theme
-from gem_browser import pdf_viewer
 
 ZOOM_MIN = 0.25
 ZOOM_MAX = 3.0
 ZOOM_STEP = 0.1
+
+# gemaction kanalından kabul edilen eylem adları. Yeni sekme sayfası ve
+# gem:// iç sayfaları dışında HİÇBİR kaynak bu listeye giremez; liste dışı
+# ad sessizce yoksayılır (window.py'de de ayrıca doğrulanır).
+_GEM_ACTIONS = frozenset({
+    # yeni sekme sayfası
+    "request_add_bookmark",
+    "request_remove_bookmark",
+    "request_edit_bookmark",
+    # gem:// iç sayfaları
+    "cancel",
+    # gem://settings
+    "save_settings", "pick_background", "clear_data", "set_default_browser",
+    # gem://downloads
+    "toggle_download", "cancel_download", "open_path", "show_in_folder",
+    "clear_downloads",
+    # gem://history
+    "open_url", "clear_history",
+    # gem://passwords
+    "unlock_vault", "add_password", "delete_password", "reveal_password",
+    "change_password", "import_passwords_csv", "export_passwords_csv",
+})
+
+
+def _is_trusted_temp_file_url(url_str: str) -> bool:
+    """Verilen URL, sistem geçici dizininde (tempfile.gettempdir()) bizim
+    ürettiğimiz yeni sekme veya PDF görüntüleyici dosyalarından biri mi?
+
+    DİKKAT: bu dosya adlarına dayalı güven, dosyanın İÇERİĞİNİ doğrulamaz.
+    Güvenilir kabul edilen bir dosya, tam gemaction yetkisi kazanır
+    (parola kasasını dışa aktarma, tarama verilerini silme...). Bu yüzden
+    kabul dizini mümkün olduğunca dar tutulur: tempfile.gettempdir()
+    (/tmp, 1777) BİLEREK kabul EDİLMEZ — oraya yazılmış
+    "gem_browser_new_tab_evil.html" adlı bir dosya, gem// yönlendirmesi
+    olmadan tam yetki kazanırdı. Yalnızca new_tab._temp_dir() ve
+    pdf_viewer._temp_dir() gibi 0700'lik özel dizinler tanınır; her iki
+    üretici de dosyayı yazmadan ÖNCE bu dizinleri oluşturur."""
+    if not url_str:
+        return False
+    try:
+        u = QUrl(url_str)
+    except Exception:
+        return False
+    if u.scheme().lower() != "file":
+        return False
+    try:
+        local_raw = u.toLocalFile() or unquote(u.path())
+        path = os.path.realpath(local_raw)
+    except Exception:
+        return False
+
+    from gem_browser import new_tab as _nt, pdf_viewer as _pv
+    allowed_roots = []
+    for provider in (_nt, _pv):
+        getter = getattr(provider, "_temp_dir", None)
+        if callable(getter):
+            try:
+                allowed_roots.append(os.path.realpath(getter()))
+            except Exception:
+                pass
+
+    inside = False
+    for root in allowed_roots:
+        if path == root or path.startswith(root + os.sep):
+            inside = True
+            break
+    if not inside:
+        return False
+    name = os.path.basename(path)
+    return name.startswith("gem_browser_new_tab") or name.startswith("gem_pdf_viewer_")
+
+
+def _is_trusted_gem_source(source_id: str) -> bool:
+    """console.log("gemaction:…") mesajının BİZİM sayfamızdan geldiğini doğrular.
+
+    İki güvenilir kaynak vardır:
+
+    1) gem:// İÇ SAYFALARI — şema TAM OLARAK "gem" ve host, iç sayfa
+       listesindeki bir ad olmalı.
+    2) file:// GEÇİCİ DOSYALAR (yeni sekme / PDF görüntüleyici) —
+       `_is_trusted_temp_file_url` ile doğrulanır.
+    """
+    if not source_id:
+        return False
+    try:
+        u = QUrl(source_id)
+    except Exception:
+        return False
+    scheme = u.scheme().lower()
+    if scheme == gem_internal_pages.SCHEME:
+        return (u.host() or "").lower() in gem_internal_pages.PAGES
+    return _is_trusted_temp_file_url(source_id)
+
+# Hatırlanmayan (her seferinde sorulan) izin özellikleri
+_NO_REMEMBER_FEATURES = {"DesktopVideoCapture", "DesktopAudioVideoCapture"}
 
 # Sekme küçük resimleri (hover önizlemeleri) bellekte BU boyutta saklanır:
 # önizleme kutusunun (220x124) 2 katı — hidpi ekranlarda netlik için.
@@ -79,33 +187,267 @@ _WEB_CONTEXT_MENU_TR = {
 }
 
 
-def _translate_web_context_menu(menu, lang: str) -> None:
-    if lang != "tr":
-        return
-    for action in menu.actions():
-        if action.isSeparator():
-            continue
-        raw_text = action.text().replace("&", "").strip()
-        translated = _WEB_CONTEXT_MENU_TR.get(raw_text.lower())
-        if translated:
-            action.setText(translated)
-        sub_menu = action.menu()
-        if sub_menu is not None:
-            _translate_web_context_menu(sub_menu, lang)
+# --- Web içerik bağlam menüsü (sağ tık) ---------------------------------
+# NEDEN ELLE KURULUYOR (ölçülmüş, tahmin değil):
+#   * Bu kurulumun QtWebEngine'i PyQt'ye `contextMenuRequested` sinyalini
+#     SUNMUYOR: QWebEnginePage meta-object'inde 45 sinyal var, içlerinde
+#     hiçbiri contextMenu* değil; hasattr(contextMenuRequested)=False.
+#   * `contextMenuData()` da kaldırılmış (hasattr=False).
+#   * Qt'nin kendi `createStandardContextMenu()` yardımcısı bu yüzden
+#     bağlam verisini ALAMIYOR ve BOŞ bir menü döndürüyor (düz metin,
+#     bağlantı, görsel, bağlantı içindeki görsel — dördünde de boş).
+#     Kullanıcının "sağ tık menüsü hiç çıkmıyor" şikâyetinin sebebi bu.
+#     (Aynı yardımcı ikinci kez çağrıldığında ayrıca SEGFAULT veriyor.)
+#   * Aynı eksiklik yüzünden BAĞLAMA BAĞLI standart WebAction'lar da
+#     çalışmıyor (ölçüldü): CopyImageToClipboard panoya görsel
+#     koymuyor, DownloadImageToDisk indirme başlatmıyor,
+#     OpenLinkInNewTab sekme açmıyor, SelectAll+Copy panoya yazmıyor.
+#   * QWebEngineProfile.download() da bu bağlamlarda sunulmuyor.
+# Bu yüzden hem menü hem de görsel/bağlantı eylemleri burada uygulanır.
+# Yalnızca BAĞLAM VERİSİNE İHTİYAÇ DUYMAYAN sayfa düzeyi eylemler
+# (Geri/İleri/Yenile/Durdur ve "Sayfa kaynağını görüntüle") Qt'nin kendi
+# WebAction'larıyla bırakıldı — bunlar ölçüldüğü gibi çalışıyor ve
+# projenin kendi gezinme politikası/devtools akışıyla bütünleşiyor.
+_CTX_EN = {
+    "open_image_in_new_tab": "Open image in new tab",
+    "save_image_as": "Save image as...",
+    "copy_image": "Copy image",
+    "copy_image_address": "Copy image address",
+    "open_link_in_new_tab": "Open link in new tab",
+    "save_link_as": "Save link as...",
+    "copy_link_address": "Copy link address",
+    "back": "Back",
+    "forward": "Forward",
+    "reload": "Reload",
+    "stop": "Stop",
+    "view_source": "View page source",
+    "inspect": "Inspect",
+    "cut": "Cut",
+    "copy": "Copy",
+    "paste": "Paste",
+    "select_all": "Select all",
+}
 
 
-def _safe_load(view, url: QUrl):
-    """Gecikmeli load: 0ms singleShot penceresinde view silinmiş olabilir."""
+def _ctx_label(key: str, lang: str) -> str:
+    """Menü öğesinin metni: Türkçe ise _WEB_CONTEXT_MENU_TR'den, değilse
+    İngilizce kaynak metinden. İki sözlük karıştırılmaz — İngilizce
+    metinler tek yerde (_CTX_EN), çeviriler tek yerde
+    (_WEB_CONTEXT_MENU_TR)."""
+    en = _CTX_EN.get(key, key)
+    if lang == "tr":
+        return _WEB_CONTEXT_MENU_TR.get(en.lower(), en)
+    return en
+
+
+# Tıklama noktasının altındaki öğeyi tanır: görsel (img / SVG image),
+# görselin/öğenin çevreleyen <a href>, düzenlenebilir alan ve seçili metin.
+_CTX_PROBE_JS = """
+(() => {
+  const x = __X__, y = __Y__;
+  let el = null;
+  try { el = document.elementFromPoint(x, y); } catch (e) { el = null; }
+  const imgOf = (node) => {
+    let n = node;
+    for (let i = 0; n && n.tagName && i < 6; i++) {
+      const t = String(n.tagName).toLowerCase();
+      if (t === 'img' || t === 'image') return n;
+      n = n.parentNode;
+    }
+    return null;
+  };
+  const linkOf = (node) => {
+    let n = node;
+    for (let i = 0; n && n.tagName && i < 8; i++) {
+      if (String(n.tagName).toLowerCase() === 'a' && n.getAttribute('href')) {
+        try { return n.href; } catch (e) { return n.getAttribute('href'); }
+      }
+      n = n.parentNode;
+    }
+    return '';
+  };
+  let selected = '';
+  try { selected = String(window.getSelection() || ''); } catch (e) {}
+  const img = imgOf(el);
+  const tag = el && el.tagName ? String(el.tagName).toLowerCase() : '';
+  const editable = !!(el && (el.isContentEditable === true ||
+      tag === 'input' || tag === 'textarea' || tag === 'select'));
+  return JSON.stringify({
+    image: img ? String(img.currentSrc || img.src ||
+              img.getAttribute('xlink:href') ||
+              img.getAttribute('href') || '') : '',
+    link: el ? linkOf(el) : '',
+    editable: editable,
+    loading: document.readyState !== 'complete',
+    selected: selected.length > 200000 ? selected.slice(0, 200000) : selected,
+  });
+})()
+"""
+
+_CTX_SELECT_ALL_JS = """
+(() => {
+  try {
+    const sel = window.getSelection();
+    const r = document.createRange();
+    r.selectNodeContents(document.body || document.documentElement);
+    sel.removeAllRanges(); sel.addRange(r);
+  } catch (e) {}
+})()
+"""
+
+# Aynı sağ tık için iki menü üretilmesini engelleyen kilit parametreleri.
+# Çift olay (event() + contextMenuEvent()) AYNI olay döngüsü turunda,
+# yani mikrosaniye ölçeğinde arayla gelir; 0.35 sn'lik debounce tek
+# başına yeterlidir. Kilit ek olarak menü AÇIK kaldığı sürece yeni isteği
+# reddeder; meni̇ kapanınca (aboutToHide) ya da _CTX_MENU_LOCK_MS sonunda
+# açılır — böylece kilit hiçbir koşulda takılı kalmaz ve sonraki gerçek
+# sağ tıklar etkilenmez.
+_CTX_MENU_DEBOUNCE = 0.35
+_CTX_MENU_LOCK_MS = 500
+
+# Görsel/bağlantı verisi Python tarafında çekilir ve indirilir: ağdan
+# doğrudan okumayı CORS engelliyor (pdf_viewer.fetch_pdf_to_temp ile aynı
+# gerekçe) ve bağlam verisi gelmediği için Qt'nin indirme/kopyalama
+# yollarının hiçbiri kullanılamıyor. Ortak uygulama indirme katmanında
+# (bkz. downloads.fetch_url_bytes / DownloadManager.start_url_download).
+
+# Pano kopyalama için: view'da tutulan thread (aşağıda _CtxFetchThread).
+
+
+class _CtxFetchThread(QThread):
+    """"Görseli kopyala" için baytları arka planda çeker.
+
+    İndirme (kaydetme) yolu QThread'i indirme katmanında yönetiyor
+    (DownloadManager.start_url_download); burada yalnızca pano kopyalama
+    için gereken saf çekim var. Aynı yardımcıyı kullanır
+    (gem_browser.downloads.fetch_url_bytes)."""
+
+    # Sinyal imzaları, bağlandıkları slotlarla BİREBİR eşleşmeli
+    # (BrowserTab._ctx_fetch_ok / _ctx_fetch_fail). PyQt6, C++ tarafından
+    # çağrılan bir slotta argüman sayısı uyuşmazlığını TypeError olarak
+    # yutar ve uygulamayı sessizce düşürür — bu tuzak bir kez yaşandı.
+    done_bytes = pyqtSignal(bytes, str, str)   # veri, mime, kaynak url
+    done_fail = pyqtSignal(str, str)           # kaynak url, hata metni
+
+    def __init__(self, url, referer="", parent=None):
+        super().__init__(parent)
+        self._url = url
+        self._referer = referer or ""
+
+    def run(self):
+        try:
+            data, mime = gem_downloads.fetch_url_bytes(self._url, self._referer)
+        except Exception as exc:
+            self.done_fail.emit(self._url, str(exc) or exc.__class__.__name__)
+            return
+        self.done_bytes.emit(data, mime, self._url)
+
+
+# _translate_web_context_menu KALDIRILDI: menü artık Qt'nin hazır
+# menüsünden değil, _build_context_menu() ile elle kuruluyor ve metinleri
+# _ctx_label() veriyor. İki ayrı çeviri/tercih mekanizmasının birlikte
+# yaşaması, ileride birinin güncellenip diğerinin unutulmasına yol açar.
+# _WEB_CONTEXT_MENU_TR sözlüğü KORUNDU: _ctx_label() onu kullanıyor.
+
+
+def _safe_load(view, url):
+    """Gecikmeli load: 0ms singleShot penceresinde view silinmiş olabilir.
+
+    url hem QUrl hem str olabilir (pdf_viewer.build_viewer_url() str
+    döndürür) — QWebEngineView.load() PyQt6'da yalnızca QUrl kabul
+    ettiğinden dönüşüm burada normalleştirilir."""
     try:
+        if not isinstance(url, QUrl):
+            url = QUrl(url)
         view.load(url)
-    except RuntimeError:
+    except (RuntimeError, TypeError):
         pass
+
+
+# ---------------------------------------------------------------------------
+# Parola yakalama ("Şifreyi kaydet" teklifi)
+#
+# Betik, sayfanın JS'inden YALITILMIŞ dünyada (ApplicationWorld) çalışır:
+# sayfa betikleri değişkenlerini/nonce'unu göremez. Gönderim yakalanınca
+# console.log ile "<nonce><base64(json)>" yazar; CustomWebPage bunu
+# javaScriptConsoleMessage içinde (kaynak = userscript:gem_pw_capture ve
+# nonce eşleşmesi şartıyla) yakalayıp tüketir. Parola ne sekme başlığına
+# ne geçmişe ne de sayfa DOM'una yazılır.
+# ---------------------------------------------------------------------------
+_PW_SCRIPT_NAME = "gem_pw_capture"
+_PW_CAPTURE_JS = r"""
+(function() {
+  if (window.__gemPwHook) return; window.__gemPwHook = true;
+  var NONCE = "__NONCE__";
+  var last = '', lastT = 0;
+  function isVisible(el) {
+    return !!(el && (el.offsetParent !== null || (el.getClientRects && el.getClientRects().length > 0)));
+  }
+  function findUser(root, pw) {
+    var c = root.querySelectorAll('input[type=email], input[type=text], input[type=tel], input:not([type])');
+    var user = null, fallback = null;
+    for (var i = 0; i < c.length; i++) {
+      if (!c[i].value || c[i].type === 'hidden') continue;
+      // DOM sırasında şifre alanından ÖNCE gelen son dolu alan
+      if (c[i].compareDocumentPosition(pw) & Node.DOCUMENT_POSITION_FOLLOWING) {
+        fallback = c[i];
+        if (isVisible(c[i])) user = c[i];
+      }
+    }
+    return user || fallback;
+  }
+  function capture(root) {
+    try {
+      if (!root || !root.querySelectorAll) return;
+      var pws = root.querySelectorAll('input[type=password]');
+      var pw = null;
+      for (var i = 0; i < pws.length; i++) { if (pws[i].value) pw = pws[i]; }
+      if (!pw) return;
+      var u = findUser(root, pw);
+      var json = JSON.stringify({u: u ? u.value : '', p: pw.value});
+      var msg = NONCE + btoa(unescape(encodeURIComponent(json)));
+      var now = Date.now();
+      if (msg === last && now - lastT < 2000) return;
+      last = msg; lastT = now;
+      console.log(msg);
+    } catch (err) {}
+  }
+  function containerOf(el) {
+    var f = el.closest ? el.closest('form') : null;
+    if (f) return f;
+    var r = el.parentElement;
+    for (var d = 0; r && d < 6; d++) {
+      if (r.querySelector && r.querySelector('input[type=password]')) return r;
+      r = r.parentElement;
+    }
+    return null;
+  }
+  document.addEventListener('submit', function(e) { capture(e.target); }, true);
+  // Formsuz/SPA girişler: düğme tıklaması ve şifre alanında Enter
+  document.addEventListener('click', function(e) {
+    var t = e.target && e.target.closest
+      ? e.target.closest('button, input[type=submit], input[type=button], [role=button]') : null;
+    if (t) capture(containerOf(t));
+  }, true);
+  document.addEventListener('keydown', function(e) {
+    if (e.key === 'Enter' && e.target && e.target.type === 'password') capture(containerOf(e.target));
+  }, true);
+})();
+"""
 
 
 class CustomWebPage(QWebEnginePage):
     def __init__(self, profile, parent=None, action_callback=None, new_page_callback=None,
-                 pdf_open_callback=None):
+                 pdf_open_callback=None, pw_capture_callback=None, lang="tr"):
         super().__init__(profile, parent)
+        # Dil, sayfa nesnesine de yazılır: sertifika/harici-protokol onay
+        # kartları bu sınıfın İÇİNDE kuruluyor ve self.lang okuyordu.
+        # Önceden bu nitelik hiç atanmadığı için her geçersiz sertifikada
+        # AttributeError oluşuyordu.
+        self.lang = lang or "tr"
+        self.pw_capture_callback = pw_capture_callback
+        self._pw_nonce = secrets.token_hex(12)
+        self._install_pw_capture_script()
         self.action_callback = action_callback
         self.new_page_callback = new_page_callback
         self.pdf_open_callback = pdf_open_callback
@@ -113,11 +455,46 @@ class CustomWebPage(QWebEnginePage):
         # saklarız (PDF görüntüleyiciye yönlendirmede kullanılır).
         self._gem_view = parent
 
+    def _from_internal_page(self) -> bool:
+        """Bu sayfa, uygulamanın kendi ürettiği geçici bir sayfa mı
+        (yeni sekme / PDF.js görüntüleyici)?
+
+        'gemaction://' kanalı yalnızca BU sayfalardan kabul edilmelidir;
+        aksi halde herhangi bir web sitesi adres çubuğundan bu şemaya
+        gezinerek uygulamanın eylem kanalına erişebilir. window.py'deki
+        _is_gem_internal_page ile aynı ölçüt kullanılır."""
+        try:
+            current = self.url().toString()
+        except RuntimeError:
+            return False  # sayfa nesnesi silinmiş
+        return _is_trusted_gem_source(current)
+
     def acceptNavigationRequest(self, url: QUrl, type: QWebEnginePage.NavigationType, isMainFrame: bool) -> bool:
         url_str = url.toString()
-        if "gemaction://" in url_str:
-            if self.action_callback:
-                self.action_callback(url)
+        # Kendi ürettiğimiz geçici sayfalar (yeni sekme / PDF görüntüleyici)
+        # görsel ve favicon kaynaklarını file:// / https:// olarak çekiyor.
+        # Bu izinler profil seviyesinde kapalı olduğu için (aksi halde TÜM
+        # web sayfaları kullanıcının dosyalarını okuyabilirdi) sayfa
+        # YÜKLENMEDEN ÖNCE, burada verilir. Kullanıcının adres çubuğundan
+        # ya da oturum geri yüklemeden gelen gezinmeler de bu yolu kullanır.
+        if isMainFrame:
+            BrowserTab._apply_internal_page_settings(self, url_str)
+        if url.scheme().lower() == 'gemaction':
+            # İki koşul birden zorunlu:
+            #  * isMainFrame — alt çerçeveler kanalı TETİKLEYEMEZ.
+            #    _from_internal_page() üst ÇERÇEVE'nin URL'sine bakar, yani
+            #    güvenilen bir sayfanın içine gömülü bir alt çerçeve kendi
+            #    gezinmesini gemaction:// yapıp ayrıcalıklı eylem
+            #    çalıştırabiliyordu.
+            #  * _from_internal_page() — kanal yalnız UYGULAMANIN kendi
+            #    ürettiği sayfalardan kabul edilir.
+            # Ayrıca kaynak değil, şema HER ZAMAN tüketilir: aksi halde
+            # gemaction:// adresine yapılan gezinme kaynağa göre
+            # super()'a düşüp Chromium'un "bilinmeyen protokol" hatasını
+            # gösteriyordu.
+            if isMainFrame and self._from_internal_page():
+                if self.action_callback:
+                    self.action_callback(url)
             return False
         # PDF'leri sekme içinde PDF.js görüntüleyicide aç (bkz. pdf_viewer.py):
         # bu sistemdeki QtWebEngine paketi yerleşik PDF görüntüleyici
@@ -132,7 +509,16 @@ class CustomWebPage(QWebEnginePage):
         # gezinme olarak değerlendirme (False → boş sayfa/stuck olmaz).
         scheme = url.scheme().lower()
         if isMainFrame and scheme and scheme not in _WEB_SCHEMES:
-            QDesktopServices.openUrl(url)
+            # Yalnızca kullanıcı eyleminde (tıklama/adres yazma) harici
+            # işleyiciye devredilir; sitenin kendiliğinden yönlendirdiği
+            # harici şemalar sessizce engellenir. Kullanıcı eyleminde bile
+            # Chrome gibi bir onay kartı gösterilir.
+            nav_t = type
+            user_action = nav_t in (QWebEnginePage.NavigationType.NavigationTypeLinkClicked,
+                                    QWebEnginePage.NavigationType.NavigationTypeTyped)
+            if not user_action:
+                return False
+            self._confirm_external_open(url)
             return False
         if isMainFrame and pdf_viewer.should_redirect_to_viewer(url):
             if url.scheme() in ("http", "https"):
@@ -142,15 +528,123 @@ class CustomWebPage(QWebEnginePage):
                 if self.pdf_open_callback:
                     self.pdf_open_callback(url)
                 return False
-            target = pdf_viewer.build_viewer_url(url_str)
+            try:
+                target = pdf_viewer.build_viewer_url(url_str)
+            except pdf_viewer.PdfViewerUnavailable:
+                target = ""  # görüntüleyici yok: normal akışa düş
             if target:
                 view = self._gem_view
                 if view is not None:
+                    # build_viewer_url() str döndürüyor; QWebEngineView.load()
+                    # PyQt6'da yalnızca QUrl kabul ediyor (str verilirse
+                    # TypeError). Dönüşüm burada yapılmalı.
                     QTimer.singleShot(0, lambda v=view, t=target: _safe_load(v, t))
                     return False
         return super().acceptNavigationRequest(url, type, isMainFrame)
 
+    def _confirm_external_open(self, url: QUrl):
+        """Harici şema için Chrome tarzı onay kartı (sol üst, non-bloklayan);
+        'Aç' denirse işletim sistemi işleyicisine devredilir."""
+        from gem_browser.modern_popup import OverlayPopup, _popup_theme, _popup_accent
+        from gem_browser.window import _launch_external
+        try:
+            win = self.window()
+            scheme = url.scheme().lower()
+            host = url.host() or url.toString()[:60]
+            card = OverlayPopup(
+                win,
+                'Harici uygulama açılsın mı?' if self.lang == 'tr' else 'Open external app?',
+                (f"Bu bağlantı '{scheme}://' uygulamasını açmak istiyor:\n{host}")
+                if self.lang == 'tr' else
+                (f"This link wants to open the '{scheme}://' handler:\n{host}"),
+                [('Vazgeç', 'secondary'), ('Aç', 'primary')],
+                icon_glyph='🌐', theme=_popup_theme(win), accent=_popup_accent(win))
+            card.completed.connect(lambda role, u=QUrl(url): _launch_external(u) if role == 'primary' else None)
+            card.show_at(getattr(win, 'url_bar', None))
+            card.raise_()
+        except Exception:
+            pass
+
+    def _install_pw_capture_script(self):
+        script = QWebEngineScript()
+        script.setName(_PW_SCRIPT_NAME)
+        script.setWorldId(QWebEngineScript.ScriptWorldId.ApplicationWorld)
+        script.setInjectionPoint(QWebEngineScript.InjectionPoint.DocumentReady)
+        script.setRunsOnSubFrames(False)
+        script.setSourceCode(_PW_CAPTURE_JS.replace("__NONCE__", self._pw_nonce))
+        self.scripts().insert(script)
+
+    def _handle_pw_message(self, b64: str):
+        try:
+            data = json.loads(base64.b64decode(b64, validate=True).decode("utf-8"))
+            user, pwd = data.get("u", ""), data.get("p", "")
+            if not isinstance(user, str) or not isinstance(pwd, str):
+                return
+            if not pwd or len(pwd) > 1024 or len(user) > 512:
+                return
+        except (ValueError, TypeError, AttributeError):
+            return
+        if self.pw_capture_callback is not None:
+            self.pw_capture_callback(self.url().toString(), user, pwd)
+
+    def certificateError(self, error):
+        """Geçersiz sertifika: üzerine yazılabilirse KULLANICIYA SORULUR
+        (Chrome tarzı uyarı overlay'i, adres çubuğu altında). Karar
+        verileana kadar gezinme defer() ile bekletilir. Yazılamayan
+        sertifikalar Qt varsayılanı gibi reddedilir."""
+        try:
+            if not error.isOverridable():
+                return False
+            error.defer()
+            QTimer.singleShot(0, lambda: self._ask_certificate_override(error))
+            return True
+        except Exception:
+            return False
+
+    def _ask_certificate_override(self, error):
+        from gem_browser.modern_popup import OverlayPopup, _popup_theme, _popup_accent
+        lang = getattr(self, "lang", "tr")
+        # Bu metot QTimer.singleShot içinden, yani C++ tarafından çağrılan
+        # bir bağlamdan geliyor: buradaki beklenmedik bir hata (silinmiş
+        # pencere, alınmamış QObject…) gezinmeyi yarıda bırakıp süreci
+        # düşürüyordu. defer() zaten çağrıldığı için HATA YOLUNDA DA
+        # mutlaka rejectCertificate() ile kapatılmalı.
+        try:
+            win = self.window()
+            if win is None:
+                error.rejectCertificate()
+                return
+            desc = error.errorDescription() or "bilinmeyen hata"
+            host = error.url().host() if hasattr(error, 'url') else ''
+            card = OverlayPopup(
+                win,
+                'Güvenlik riski: sertifika geçersiz' if lang == 'tr' else 'Security risk: invalid certificate',
+                (f"{host} geçersiz bir güvenlik sertifikası kullanıyor:\n{desc}\n\n"
+                 "Bağlanırsanız şifreleriniz ve kişisel verileriniz expose "
+                 "edilebilir. Yine de devam edilsin mi?")
+                if lang == 'tr' else
+                (f"{host} uses an invalid security certificate:\n{desc}\n\n"
+                 "Proceeding may expose your passwords and personal data. "
+                 "Continue anyway?"),
+                [('Güvenli Kal' if lang == 'tr' else 'Back to safety', 'secondary'),
+                 ('Yine de Devam Et' if lang == 'tr' else 'Proceed anyway', 'danger')],
+                icon_glyph='⚠️', theme=_popup_theme(win), accent=_popup_accent(win))
+            card.completed.connect(lambda role: error.acceptCertificate() if role in ('primary', 'danger') else error.rejectCertificate())
+            card.show_at(getattr(win, 'url_bar', None))
+            card.raise_()
+        except Exception:
+            try:
+                error.rejectCertificate()
+            except Exception:
+                pass
+
     def javaScriptConsoleMessage(self, level, message, line_number, source_id):
+        # Parola yakalama kanalı: yalnızca yalıtılmış-dünya betiğimizden
+        # (kaynak userscript:gem_pw_capture) ve doğru nonce ile gelen mesaj.
+        if (source_id == "userscript:" + _PW_SCRIPT_NAME
+                and message.startswith(self._pw_nonce)):
+            self._handle_pw_message(message[len(self._pw_nonce):])
+            return None
         # new tab sayfası ile uygulama arasındaki eylem kanalı: sayfa
         # console.log("gemaction:...") ile istek gönderir, burada yakalanıp
         # action_callback'a (gemaction://...) dönüştürülerek iletilir.
@@ -158,26 +652,29 @@ class CustomWebPage(QWebEnginePage):
         # gezinmesi Chromium tarafından sessizce düşürülüyor (hiçbir
         # acceptNavigationRequest üretilmiyor); console kanalı ise sürümden
         # bağımsız ve sekme başına çalışır.
-        # GÜVENLİK: yalnızca KENDİ ürettiğimiz sayfalardan (yeni sekme,
-        # PDF görüntüleyici) gelen mesajlar kabul edilir — source_id, mesajın
-        # geldiği betiğin URL'idir ve dış siteler bunu taklit edemez. Aksi
-        # halde herhangi bir web sitesi console.log ile favori diyaloğu
-        # spam'leyebilirdi.
-        source_ok = bool(source_id) and (
-            "gem_browser_new_tab" in source_id or "gem_pdf_viewer_" in source_id)
-        if source_ok and message.startswith("gemaction:"):
+        # GÜVENLİK: yalnızca KENDİ ürettiğimiz geçici dosyalardan gelen mesajlar
+        # kabul edilir. Önceki kontrol ("source_id içinde geç_belirteç var mı")
+        # YETERSİZDİ: Chromium'da source_id inline betikler için belgenin
+        # kendi URL'idir, dolayısıyla https://herhangi.com/?q=gem_browser_new_tab
+        # gibi bir adres bu kanala erişip favori diyaloğu spam'leyebilirdi.
+        # Artık kaynak SADECE sistem geçici dizinimizdeki kendi dosyamız olabilir.
+        if _is_trusted_gem_source(source_id) and message.startswith("gemaction:"):
             rest = message[len("gemaction:"):].strip()
             # Biçim: "eylem_adi" ya da "eylem_adi <encodeURIComponent'li veri>".
             # Veri QUrl'e ?url= sorgusu olarak eklenir (boşluk/QUrl geçersizliği
             # olmasın diye ayraç olarak boşluk kullanılsa bile veri URL'in
             # GÖVDESİNE değil SORGUSUNA gider; encodeURIComponent boşlukları
             # zaten %20 yapar).
-            if " " in rest:
-                action, _, data = rest.partition(" ")
+            action, sep, data = rest.partition(" ")
+            # Eylem adı beyaz listede olmalı: aksi halde saldırgan "?url=" gibi
+            # karakterlerle QUrl'in host/path kısmını değiştirebilirdi.
+            if action not in _GEM_ACTIONS:
+                return None
+            if sep:
                 url = QUrl(f"gemaction://{action}?url={data}")
             else:
-                url = QUrl(f"gemaction://{rest}")
-            if self.action_callback and not url.isEmpty():
+                url = QUrl(f"gemaction://{action}")
+            if self.action_callback and url.isValid():
                 self.action_callback(url)
             return None
         return super().javaScriptConsoleMessage(level, message, line_number, source_id)
@@ -194,6 +691,14 @@ class ZoomableWebView(QWebEngineView):
     def __init__(self, parent=None, browser_tab=None):
         super().__init__(parent)
         self._browser_tab = browser_tab
+        # Bağlam menüsündeki görsel indirmeleri: çalışan QThread referansı
+        # tutulmazsa GC onu yok eder ve iş yarıda kalır.
+        self._ctx_threads = []
+        # thread -> (veri geldiğinde, hata geldiğinde) geri çağrımları
+        self._ctx_pending = {}
+        # "Tek sağ tık, tek menü" kilidi (bkz. _handle_context_menu).
+        self._ctx_menu_locked = False
+        self._ctx_menu_ts = 0.0
 
     def wheelEvent(self, event):
         if self._browser_tab is not None and event.modifiers() & Qt.KeyboardModifier.ControlModifier:
@@ -205,23 +710,305 @@ class ZoomableWebView(QWebEngineView):
             return
         super().wheelEvent(event)
 
+    def event(self, e):
+        """Bağlam menüsü olayını BURADA yakalarız, contextMenuEvent()'te
+        değil.
+
+        NEDEN: QtWebEngineView, QEvent::ContextMenu'yi kendi event()
+        işleyicisinde karşılayıp contextMenuEvent()'e UĞRAMAYABİLİYOR.
+        Ölçüldü: gerçek bir QContextMenuEvent gönderildiğinde olay
+        "handled" dönmesine rağmen contextMenuEvent() hiç çağrılmıyordu
+        (aynı sonuç farklı koşullarda görülüp görülmeyerek değişiyordu —
+        yani yönteme güvenmek sürüm/kuruluma bağlı kırılgan bir yol).
+        Bu yüzden olayı en üst seviyede yakalayıp kendi menümüzü kuruyor,
+        QtWebEngine'in kendi (bu kurulumda boş çıkan) menüsüne hiç
+        bırakmıyoruz."""
+        if e.type() == QEvent.Type.ContextMenu and self._browser_tab is not None:
+            self._handle_context_menu(e)
+            return True
+        return super().event(e)
+
     def contextMenuEvent(self, event):
+        # Bazı kurulumlarda olay yine de buraya düşebilir; aynı işleyici
+        # kullanılır (menü iki kez kurulmaz, _handle idempotenttir).
+        if self._browser_tab is not None:
+            self._handle_context_menu(event)
+            return
+        super().contextMenuEvent(event)
+
+    def _handle_context_menu(self, event):
         page = self.page()
         if page is None:
-            super().contextMenuEvent(event)
             return
 
-        # ÖNEMLİ: createStandardContextMenu() Qt6'da QWebEnginePage'den
-        # QWebEngineView'e taşındı (bkz. Qt WebEngine değişiklik notları).
-        # Eskiden page.createStandardContextMenu() çağrılıyordu; bu Qt6'da
-        # "'CustomWebPage' object has no attribute 'createStandardContextMenu'"
-        # AttributeError'ına ve uygulamanın çökmesine (SIGABRT) yol açıyordu.
-        # Doğrusu view (self) üzerinden çağırmak.
-        menu = self.createStandardContextMenu()
-        lang = getattr(self._browser_tab, "lang", "tr") if self._browser_tab is not None else "tr"
-        _translate_web_context_menu(menu, lang)
+        # TEK SAĞ TIK, TEK MENÜ.
+        #
+        # QWebEngineView (QAbstractScrollArea) bir sağ tık olayını İKİ yolla
+        # daha iletebiliyor: doğrudan view'e event() üzerinden ve viewport
+        # üzerinden contextMenuEvent()'e. Her ikisi de aynı sağ tık için
+        # tetiklenince iki ayrı menü üretiliyordu (ölçüldü: iki menü üst
+        # üste açılıyor, kapanması için iki tık gerekiyordu).
+        #
+        # Çözüm: iki yol da korunuyor (birinin çalışmadığı durumlar vardı)
+        # ama aynı etkileşim için yalnızca BİRİ menü kurabiliyor. Kilit
+        # iki koşulla açılır: menü kapanana kadar, ya da kısa bir zaman
+        # aşımı geçene kadar (menü hiç açılmazsa kilit takılı kalmasın).
+        now = time.monotonic()
+        if self._ctx_menu_locked or (now - self._ctx_menu_ts) < _CTX_MENU_DEBOUNCE:
+            return
+        self._ctx_menu_locked = True
+        self._ctx_menu_ts = now
+        # Güvenlik ağı kilidi HEMEN başlat. Qt, sayfa yıkılırsa
+        # runJavaScript geri çağrısını sessizce düşürüyor ve bu satırdaki
+        # except RuntimeError de kilidi açmadan dönüyordu: kilit o an
+        # _CTX_MENU_LOCK_MS boyunca True kalıyor, sonraki her sağ tık
+        # 757. satırda eleniyordu — yani sekmede sağ tık menüsü kalıcı
+        # olarak ölü kalıyordu (menü hiç açılmadan).
+        QTimer.singleShot(_CTX_MENU_LOCK_MS, self._ctx_menu_unlock)
+
+        # Tıklama noktasını sayfanın CSS koordinatına çevir. QtWebEngine'de
+        # view koordinatı ile sayfa CSS pikseli arasındaki tek ölçek faktörü
+        # zoom'dur; sayfa kaydırma zaten viewport'a görelidir.
+        pos = event.pos()
+        try:
+            zoom = float(self.zoomFactor() or 1.0)
+        except (RuntimeError, TypeError, ValueError):
+            zoom = 1.0
+        if zoom <= 0:
+            zoom = 1.0
+        js = (_CTX_PROBE_JS
+              .replace("__X__", repr(int(round(pos.x() / zoom))))
+              .replace("__Y__", repr(int(round(pos.y() / zoom)))))
+        global_pos = event.globalPos()
+
+        def done(raw):
+            self._popup_context_menu(raw, global_pos)
+
+        try:
+            page.runJavaScript(js, done)
+        except RuntimeError:
+            self._ctx_menu_unlock()  # kilit asla takılı kalmasın
+            return
+
+    def _popup_context_menu(self, raw, global_pos):
+        try:
+            info = json.loads(raw) if isinstance(raw, str) and raw else {}
+        except (ValueError, TypeError):
+            info = {}
+        if not isinstance(info, dict):
+            info = {}
+        menu = self._build_context_menu(info)
+        if menu is None:
+            self._ctx_menu_unlock()
+            return
         menu.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
-        menu.popup(event.globalPos())
+        menu.aboutToHide.connect(self._ctx_menu_unlock)
+
+        # Menü, sağ tık olayı ÇÖRÜLDÜKTEN SONRA (JS turundan dönüşte)
+        # gösteriliyor. Bu arada view'in sağ tuş fare yakalaması hâlâ
+        # duruyor; popup() bunun içinde çağrılırsa menü grab alamıyor ve
+        # kullanıcı bir öğeye İLK tıkladığında seçim yapılmıyor (menü
+        # kapanmıyor), ancak İKİNCİ tıklamada çalışıyordu.
+        # Düzeltme: popup'ı bir olay döngüsü turu sonraya bırak — bu
+        # sırada sağ tuşun bırakılma olayı işlenmiş ve grab serbest kalmış
+        # olur.
+        # DİKKAT: burada releaseMouse()/setMouseGrab() ÇAĞRILMAZ; görünmeyen
+        # bir fare yakalaması üzerinde çağrıldıklarında Qt hata üretiyor ve
+        # süreç düşüyordu (ölçüldü: qFatal, QObject::event içinden).
+        def show():
+            try:
+                menu.popup(global_pos)
+            except RuntimeError:
+                self._ctx_menu_unlock()
+
+        QTimer.singleShot(0, show)
+        # Menü hiç açılmazsa (ör. görünmez pencere) kilit takılı kalmasın.
+        QTimer.singleShot(_CTX_MENU_LOCK_MS, self._ctx_menu_unlock)
+
+    def _ctx_menu_unlock(self):
+        """Bağlam menüsü kilidini açar ve olay damgasını tazeler."""
+        self._ctx_menu_locked = False
+        self._ctx_menu_ts = time.monotonic()
+
+    # ---- menü eylemlerinin arka plan işleri ----
+    def _page_js(self, code):
+        try:
+            self.page().runJavaScript(code)
+        except RuntimeError:
+            pass
+
+    def _copy_text(self, text):
+        if text:
+            QGuiApplication.clipboard().setText(text)
+
+    def _open_url_new_tab(self, url):
+        q = QUrl(url)
+        scheme = (q.scheme() or "").lower()
+        if not q.isValid() or scheme not in _WEB_SCHEMES:
+            return
+        tab = self._browser_tab
+        win = tab.window() if tab is not None else None
+        if win is not None and hasattr(win, "add_new_tab"):
+            win.add_new_tab(q)
+
+    def _start_fetch(self, url, on_bytes, on_fail=None):
+        """URL'yi arka planda indirir; view kapanmışsa sessizce çeker.
+
+        ÖNEMLİ: Sinyaller lambda'ya değil, view'ın KENDİ slotlarına
+        bağlanır. QThread'den gelen pyqtSignal bir lambda'ya bağlandığında
+        PyQt onu iş parçacığında ÇALIŞTIRIR (alıcı QObject değil); pano ve
+        sayfa işlemleri GUI thread'inde yapılmalıdır."""
+        thread = _CtxFetchThread(url, self.url().toString())
+        # Thread'i referanslı tut: GC'ye düşerse iş yarıda kalır.
+        self._ctx_threads.append(thread)
+        self._ctx_pending[thread] = (on_bytes, on_fail)
+        thread.done_bytes.connect(self._ctx_fetch_ok)
+        thread.done_fail.connect(self._ctx_fetch_fail)
+        thread.finished.connect(self._ctx_fetch_cleanup)
+        thread.start()
+
+    def _ctx_fetch_ok(self, data, mime, src):
+        entry = self._ctx_pending.get(self.sender())
+        if entry and entry[0]:
+            try:
+                entry[0](data, mime, src)
+            except RuntimeError:
+                pass  # view/sekme kapanmış
+
+    def _ctx_fetch_fail(self, src, message):
+        entry = self._ctx_pending.get(self.sender())
+        if entry and entry[1]:
+            try:
+                entry[1](message)
+            except RuntimeError:
+                pass
+
+    def _ctx_fetch_cleanup(self):
+        thread = self.sender()
+        if thread is None:
+            return
+        self._ctx_pending.pop(thread, None)
+        try:
+            self._ctx_threads.remove(thread)
+        except ValueError:
+            pass
+        gem_downloads.safe_delete_thread(thread)
+
+    def _notify_ctx_error(self, message):
+        """Bağlam menüsü işlemi başarısız olduğunda kullanıcıya tek satır
+        bildirim gösterir (sessizce yutmak yerine)."""
+        try:
+            from gem_browser.modern_popup import show_modern_info
+            lang = getattr(self._browser_tab, "lang", "tr")
+            parent = self._browser_tab.window() if self._browser_tab else None
+            show_modern_info(
+                parent,
+                ("Görsel işlemi tamamlanamadı: %s" % message) if lang == "tr"
+                else ("Image operation failed: %s" % message),
+                title=("Görsel" if lang == "tr" else "Image"), lang=lang,
+                warning=True)
+        except Exception:
+            pass
+
+    def _copy_image(self, url):
+        def ok(data, mime, src):
+            img = QImage.fromData(data)
+            if img.isNull():
+                self._notify_ctx_error("görsel açılamadı")
+                return
+            QGuiApplication.clipboard().setImage(img)
+
+        self._start_fetch(url, ok, lambda msg: self._notify_ctx_error(msg))
+
+    def _download_url(self, url):
+        """Görseli/bağlantıyı indir.
+
+        İndirmeyi projenin KENDİ indirme yöneticisine yönlendirir
+        (DownloadManager.start_url_download): kaydetme diyaloğu, indirme
+        balonu, geçmiş kaydı ve gem://indirmeler sayfası hep oradan
+        gelir. Qt'nin DownloadImageToDisk WebAction'ı bu kurulumda
+        çalışmadığı (ölçüldü) ve QWebEngineProfile.download() PyQt'de
+        sunulmadığı için indirme Python tarafında yapılır."""
+        tab = self._browser_tab
+        manager = getattr(tab, "download_manager", None) if tab is not None else None
+        if manager is None or not hasattr(manager, "start_url_download"):
+            self._notify_ctx_error("indirme yöneticisi bulunamadı")
+            return
+        manager.start_url_download(url, gem_downloads.suggest_name(url, ""),
+                                   self.url().toString())
+
+    def _build_context_menu(self, info):
+        tab = self._browser_tab
+        page = self.page()
+        if page is None:
+            return None
+        lang = getattr(tab, "lang", "tr") if tab is not None else "tr"
+        menu = QMenu(self)
+        img = str(info.get("image") or "").strip()
+        link = str(info.get("link") or "").strip()
+        editable = bool(info.get("editable"))
+        selected = str(info.get("selected") or "")
+
+        def act(key, fn):
+            a = menu.addAction(_ctx_label(key, lang))
+            a.triggered.connect(lambda _=False: fn())
+            return a
+
+        def sep():
+            # Süsleyici ayırıcı: yalnızca öncesinde gerçek bir öğe varsa.
+            if menu.actions() and not menu.actions()[-1].isSeparator():
+                menu.addSeparator()
+
+        if img:
+            act("open_image_in_new_tab", lambda: self._open_url_new_tab(img))
+            act("save_image_as", lambda: self._download_url(img))
+            menu.addSeparator()
+            act("copy_image", lambda: self._copy_image(img))
+            act("copy_image_address", lambda: self._copy_text(img))
+
+        if link:
+            sep()
+            act("open_link_in_new_tab", lambda: self._open_url_new_tab(link))
+            act("save_link_as", lambda: self._download_url(link))
+            menu.addSeparator()
+            act("copy_link_address", lambda: self._copy_text(link))
+
+        if editable or selected:
+            sep()
+            if editable:
+                act("cut", lambda: self._page_js(
+                    "document.execCommand('cut');"))
+            if selected:
+                # Seçili metni doğrudan panoya alıyoruz: standart Copy
+                # WebAction'ı bağlam verisi olmadan çalışmıyor (ölçüldü).
+                act("copy", lambda: self._copy_text(selected))
+            elif editable:
+                act("copy", lambda: self._page_js(
+                    "document.execCommand('copy');"))
+            if editable:
+                act("paste", lambda: self._page_js(
+                    "document.execCommand('paste');"))
+            act("select_all", lambda: self._page_js(_CTX_SELECT_ALL_JS))
+
+        sep()
+        act("back", lambda: page.triggerAction(
+            QWebEnginePage.WebAction.Back))
+        act("forward", lambda: page.triggerAction(
+            QWebEnginePage.WebAction.Forward))
+        if info.get("loading"):
+            act("stop", lambda: page.triggerAction(
+                QWebEnginePage.WebAction.Stop))
+        else:
+            act("reload", lambda: page.triggerAction(
+                QWebEnginePage.WebAction.Reload))
+        menu.addSeparator()
+        # Sayfa düzeyi eylemler Qt'nin kendi WebAction'larıyla: bağlam
+        # verisine ihtiyaç duymuyorlar ve projenin gezinme politikasıyla
+        # (PDF yönlendirmesi, yeni sekme oluşturma) doğru bütünleşiyorlar.
+        act("view_source", lambda: page.triggerAction(
+            QWebEnginePage.WebAction.ViewSource))
+        act("inspect", lambda: (tab.toggle_devtools() if tab is not None else None))
+        return menu
 
 
 
@@ -232,6 +1019,10 @@ class BrowserTab(QWidget):
     load_finished = pyqtSignal(bool)
     load_progress = pyqtSignal(int)
     gem_action_triggered = pyqtSignal(QUrl)
+    # Login formu gönderimi yakalandı: (sayfa url'i, kullanıcı adı, parola)
+    password_submit_captured = pyqtSignal(str, str, str)
+    # Sekmenin zoom faktörü değişti (site bazlı kalıcı zoom için)
+    zoom_changed = pyqtSignal(float)
     # Uzak PDF açma isteği (MainWindow Qt tarafında indirip görüntüleyiciyi
     # açar; bkz. window._open_pdf_flow)
     pdf_open_requested = pyqtSignal(QUrl)
@@ -247,6 +1038,10 @@ class BrowserTab(QWidget):
         self.new_page_callback = new_page_callback
         self.is_suspended = False
         self._active_permission_popups = []
+        # QApplication.focusChanged bağlantısının kurulu olup olmadığı:
+        # show_find_bar her çağrıldığında yeni bağlantı eklendiği için
+        # (PyQt disconnect yalnız tek bağlantıyı söker) sayaç şart.
+        self._find_focus_connected = False
         self.zoom_factor = 1.0
         self._thumbnail = None
         self._page_loading = False
@@ -377,6 +1172,35 @@ class BrowserTab(QWidget):
         super().resizeEvent(event)
         self._position_find_bar()
 
+    @staticmethod
+    def _is_internal_page_url(url_str: str) -> bool:
+        """URL, uygulamanın kendi ürettiği geçici bir sayfa mı
+        (yeni sekme sayfası / PDF.js görüntüleyici)?"""
+        return _is_trusted_temp_file_url(url_str)
+
+    @classmethod
+    def _apply_internal_page_settings(cls, page, url: str = ""):
+        """KENDİ ürettiğimiz geçici sayfalar için gerekli erişim izinleri.
+
+        ÖNEMLİ: Sekme başlangıçta yeni sekme sayfasıyla açıldığı için bu
+        öznitelikler True olarak başlar; sekme başka bir adrese (özellikle
+        kullanıcının açtığı yerel bir HTML dosyasına) gezindiğinde mutlaka
+        False'a geri çekilmelidir. Aksi halde yeni sekmeden gezinilen her
+        sayfa yerel dosya okuma iznini miras alır.
+        """
+        allow = cls._is_internal_page_url(url) if url else True
+        try:
+            s = page.settings()
+            s.setAttribute(
+                QWebEngineSettings.WebAttribute.LocalContentCanAccessFileUrls, allow)
+            s.setAttribute(
+                QWebEngineSettings.WebAttribute.LocalContentCanAccessRemoteUrls, allow)
+        except Exception:
+            pass
+
+    # Geriye dönük uyum adı (PDF görüntüleyici çağrıları kullanıyor).
+    _apply_pdf_viewer_settings = _apply_internal_page_settings
+
     def _create_web_view(self):
         self.view = ZoomableWebView(self, browser_tab=self)
         self.web_page = CustomWebPage(
@@ -385,10 +1209,16 @@ class BrowserTab(QWidget):
             action_callback=self.gem_action_triggered.emit,
             new_page_callback=self.new_page_callback,
             pdf_open_callback=lambda u: self.pdf_open_requested.emit(u),
+            pw_capture_callback=lambda u, user, pwd: self.password_submit_captured.emit(u, user, pwd),
+            lang=self.lang,
         )
+        # Başlangıç adresi bizim ürettiğimiz bir sayfa ise (yeni sekme),
+        # görüntü/gövde erişim izinleri SAYFA YÜKLENMEDEN ÖNCE verilmeli.
+        self._apply_internal_page_settings(self.web_page, self.initial_url.toString())
         
         self.view.setPage(self.web_page)
         self.web_page.titleChanged.connect(self.title_changed.emit)
+        self.web_page.urlChanged.connect(self._on_url_changed_for_viewer_ownership)
         self.web_page.urlChanged.connect(self.url_changed.emit)
         self.web_page.iconChanged.connect(self.icon_changed.emit)
         self.web_page.loadFinished.connect(self.load_finished.emit)
@@ -503,7 +1333,7 @@ class BrowserTab(QWidget):
 
     def _on_load_started(self):
         self._page_loading = True
-        
+
     def _on_load_finished(self, ok: bool):
         self._page_loading = False
         if ok:
@@ -588,31 +1418,129 @@ class BrowserTab(QWidget):
     def is_page_loading(self) -> bool:
         return self._page_loading
 
+    def _is_pdf_viewer_page(self) -> bool:
+        """Bu sekme dahili PDF görüntüleyici sayfasını mı gösteriyor?"""
+        if self.view is None:
+            return False
+        try:
+            return pdf_viewer.is_viewer_url(self.view.url())
+        except RuntimeError:
+            return False  # sekme kapanmış olabilir
+
+    # PDF görüntüleyicinin kendi zoom butonları. Tıklatmak, sayfanın kendi
+    # `scale` değişkenini değiştirir: YALNIZCA canvas'lar yeniden ölçeklenir,
+    # araç çubuğu (position:fixed) ve sayfa numarası etiketleri olduğu gibi
+    # kalır. Gerçek tarayıcılarda PDF görüntüleyicinin araç çubuğu native
+    # bir arayüz olduğu için küçülmez; burada aynı görünüm bu yolla elde
+    # ediliyor. Ölçülen zoom sınırları (pdf_viewer.py): 0.25 – 4.0.
+    # Ctrl+0 için "Sığdır" (fit) butonu tetiklenir: görüntüleyicide 1.0
+    # ölçeğinin karşılığı, içeriğin pencere genişliğine sığdırılmasıdır.
+    _PDF_VIEWER_ZOOM_JS = {
+        "in": "document.getElementById('zoomin')?.click()",
+        "out": "document.getElementById('zoomout')?.click()",
+        "reset": "document.getElementById('fit')?.click()",
+    }
+
+    def _zoom_pdf_viewer(self, which: str) -> bool:
+        """PDF görüntüleyici sayfasındaysa zoom'u sayfanın kendi
+        mekanizmasına yönlendirir; True dönerse ele alınmıştır.
+
+        setZoomFactor BURAYA ÇAĞRILMAZ: araç çubuğu da aynı sayfanın bir
+        <div>'i olduğu için Chromium'un sayfa zoom'u onu da ölçeklerdi."""
+        js = self._PDF_VIEWER_ZOOM_JS.get(which)
+        if js is None or self.web_page is None:
+            return False
+        if not self._is_pdf_viewer_page():
+            return False
+        try:
+            self.web_page.runJavaScript(js)
+        except RuntimeError:
+            return False
+        # Sayfa zoom'u değişmediği için zoom_factor da DEĞİŞMEZ: ne
+        # zoom_changed yayınlanır (site bazlı zoom kaydı tetiklenmez — zaten
+        # file:// için kayıt yapılmıyor) ne de sekmenin gerçek zoom'u kaybolur.
+        return True
+
     def zoom_in(self):
+        if self._zoom_pdf_viewer("in"):
+            return
         self._set_zoom(self.zoom_factor + ZOOM_STEP)
 
     def zoom_out(self):
+        if self._zoom_pdf_viewer("out"):
+            return
         self._set_zoom(self.zoom_factor - ZOOM_STEP)
 
     def zoom_reset(self):
+        if self._zoom_pdf_viewer("reset"):
+            return
         self._set_zoom(1.0)
 
-    def _set_zoom(self, factor: float):
+    def _set_zoom(self, factor: float, notify: bool = True):
+        """notify=False: kayıtlı site zoom'u uygulanırken (geri yazma döngüsü
+        ve gereksiz disk yazımı olmasın)."""
         factor = max(ZOOM_MIN, min(ZOOM_MAX, round(factor, 2)))
         self.zoom_factor = factor
         if self.view is not None:
             self.view.setZoomFactor(factor)
+        if notify:
+            self.zoom_changed.emit(factor)
+
+    @staticmethod
+    def _origin_str(origin: QUrl) -> str:
+        """İzin kartlarında gösterilecek ve karşılaştırılacak origin:
+        şema + host + port. host boşsa ham URL'ye düşülür."""
+        port = origin.port(-1)
+        host = (origin.host() or "").lower()
+        if not host:
+            return origin.toString()
+        return f"{origin.scheme().lower()}://{host}" + (f":{port}" if port != -1 else "")
+
+    @staticmethod
+    def _permission_key(origin: QUrl, feature) -> str:
+        """Karar anahtarı: şema+host+port ve özellik adı. Şema dahil: http
+        kaynağının https kararını devralmaması için."""
+        port = origin.port(-1)
+        o = f"{origin.scheme().lower()}://{origin.host().lower()}" + (f":{port}" if port != -1 else "")
+        return f"{o}|{getattr(feature, 'name', str(feature))}"
+
+    @staticmethod
+    def _permission_rememberable(origin: QUrl, feature) -> bool:
+        # Ekran paylaşımı her seferinde sorulur (Chrome da hatırlamaz);
+        # yalnızca güvenli kaynaklar için karar saklanır.
+        if getattr(feature, "name", "") in _NO_REMEMBER_FEATURES:
+            return False
+        return origin.scheme().lower() == "https" or origin.host().lower() in ("localhost", "127.0.0.1")
 
     def _handle_permission_request(self, origin: QUrl, feature):
-        host = origin.host() or origin.toString()
+        # Kullanıcıya gösterilen metin VE bayat-kart kontrolü artık
+        # yalnız host'a değil TAM ORIGIN'e (şema + host + port) dayanıyor.
+        # Aksi halde http://bank.com ya da https://bank.com:8443, gerçek
+        # https://bank.com ile AYNI "bank.com" metnini gösterip izni alabiliyor.
+        origin_str = self._origin_str(origin)
         main_window = self.window()
+        incognito = bool(getattr(main_window, "is_incognito", False))
+        rememberable = (not incognito) and self._permission_rememberable(origin, feature)
+        # "Bu site için hatırla" ile kaydedilmiş karar varsa sormadan uygula.
+        saved_settings = getattr(main_window, "settings", None)
+        if rememberable and saved_settings is not None and self.web_page is not None:
+            saved = (saved_settings.current.get("origin_permissions") or {}).get(
+                self._permission_key(origin, feature))
+            if saved in ("granted", "denied"):
+                self.web_page.setFeaturePermission(
+                    origin, feature,
+                    QWebEnginePage.PermissionPolicy.PermissionGrantedByUser
+                    if saved == "granted" else
+                    QWebEnginePage.PermissionPolicy.PermissionDeniedByUser)
+                return
         # Chrome tarzı konum: kart, ana pencere içine yerleşen CHILD
         # OVERLAY olarak adres çubuğunun hemen altında, sol kilit
         # simgesinin hizasında açılır (Wayland dahil konum garantili).
         anchor = getattr(main_window, "url_bar", None)
         main_settings = getattr(main_window, "settings", None)
         accent = gem_theme.get_accent_color(getattr(main_settings, "current", None)) if main_settings else None
-        popup = PermissionPopup(host, feature, lang=self.lang, parent=main_window, accent=accent)
+        popup = PermissionPopup(origin_str, feature, lang=self.lang, parent=main_window, accent=accent,
+                                remember=rememberable)
         # completed → kararı uygula + listeyi güncelle (popup deleteLater
         # edilir; referansı listede kalmışsa silinmiş nesneye erişim çökerdi)
         popup.completed.connect(
@@ -630,6 +1558,22 @@ class BrowserTab(QWidget):
     def _on_permission_completed(self, popup, origin: QUrl, feature, granted: bool):
         if popup in self._active_permission_popups:
             self._active_permission_popups.remove(popup)
+        # "Bu site için hatırla": yalnızca kullanıcı Allow/Deny'a BASTIYSA
+        # kaydet (gezinti/suspend yüzünden otomatik reddedilen kartlar
+        # kalıcı "reddedildi" kararı bırakmasın).
+        try:
+            chk = getattr(popup, "remember_chk", None)
+            main_window = self.window()
+            main_settings = getattr(main_window, "settings", None)
+            if (chk is not None and chk.isChecked()
+                    and getattr(popup, "user_decided", False)
+                    and main_settings is not None
+                    and not getattr(main_window, "is_incognito", False)):
+                perms = main_settings.current.setdefault("origin_permissions", {})
+                perms[self._permission_key(origin, feature)] = "granted" if granted else "denied"
+                main_settings.save()
+        except RuntimeError:
+            pass
         policy = (
             QWebEnginePage.PermissionPolicy.PermissionGrantedByUser
             if granted else
@@ -640,10 +1584,15 @@ class BrowserTab(QWidget):
 
     def _dismiss_stale_permission_popups(self, url: QUrl):
         """Sekme başka bir origin'e gezinirse bekleyen izin kartlarını
-        otomatik reddet (Chrome davranışı: gezinme isteği düşer)."""
-        host = url.host()
+        otomatik reddet (Chrome davranışı: gezinme isteği düşer).
+
+        ÖNEMLİ: karşılaştırma TAM ORIGIN üzerinden yapılır (şema+host+port).
+        Yalnız host'a bakıldığında https sayfasından http'ye (ya da farklı
+        portlu bir adrese) geçişte kart bayat sayılıp kapanmıyor ve kullanıcı
+        yanlış kaynağa izin verebiliyordu."""
+        target = self._origin_str(url)
         for popup in list(self._active_permission_popups):
-            if getattr(popup, "origin_host", "") and popup.origin_host != host:
+            if getattr(popup, "origin_host", "") and popup.origin_host != target:
                 popup.reject()
 
     def _close_all_permission_popups(self):
@@ -661,19 +1610,36 @@ class BrowserTab(QWidget):
         # tıklarsa) bar'ı otomatik kapatmak için uygulama genelindeki odak
         # değişikliklerini dinliyoruz.
         app = QApplication.instance()
-        if app is not None:
+        if app is not None and not self._find_focus_connected:
             app.focusChanged.connect(self._on_app_focus_changed)
+            self._find_focus_connected = True
 
     def hide_find_bar(self):
         self.find_bar.hide()
         self.find_count_label.setText("")
         if self.view: self.view.page().findText("")
         app = QApplication.instance()
-        if app is not None:
+        if app is not None and self._find_focus_connected:
+            # PyQt disconnect yalnızca EŞLEŞEN tek bağlantıyı söker; show_find_bar
+            # her seferinde yeni bağlantı eklendiği için sayaç şart.
             try:
                 app.focusChanged.disconnect(self._on_app_focus_changed)
-            except TypeError:
+            except (TypeError, RuntimeError):
                 pass
+            self._find_focus_connected = False
+
+    def _disconnect_find_focus(self):
+        """Sekme askıya alınırken/ kapanırken/ temizlenirken bağlantıyı
+        KESİN kopar. Aksi halde QApplication.focusChanged, silinmiş bir
+        BrowserTab'in bound method'unu tutmaya devam eder (sekme hiç GC
+        olmaz) ve sonraki odak değişiminde RuntimeError -> qFatal üretir."""
+        app = QApplication.instance()
+        if app is not None and self._find_focus_connected:
+            try:
+                app.focusChanged.disconnect(self._on_app_focus_changed)
+            except (TypeError, RuntimeError):
+                pass
+            self._find_focus_connected = False
 
     def _on_app_focus_changed(self, old, new):
         # Yeni odaklanan widget find_bar'ın kendisi ya da bir çocuğu değilse
@@ -752,6 +1718,10 @@ class BrowserTab(QWidget):
 
     def suspend(self):
         if self.is_suspended or not self.view: return
+        # find bar'ın app-seviyesi odak dinleyicisi askıya alınan sekmeye
+        # bağlı kalmasın (cleanup() da yapıyor, ama askıya alma view'i
+        # yok etmeden önce burada koparmak daha doğru).
+        self._disconnect_find_focus()
         # Video tam ekranındaysa önce normale dön: view bağımsız bir tam
         # ekran pencere iken uyutulursa pencere yüzen boş bir tam ekran
         # olarak kalırdı.
@@ -803,8 +1773,46 @@ class BrowserTab(QWidget):
         self._create_web_view()
         self.is_suspended = False
 
+    def _on_url_changed_for_viewer_ownership(self, url: QUrl):
+        """Bu sekmenin hangi PDF.js görüntüleyici dosyasını GÖSTERDİĞİNİ
+        takip eder.
+
+        Neden önemli: pdf_viewer._cleanup_old, "bir sekmede açık olan"
+        dosyaları silmez. O liste daha önce build_viewer_url İÇİNDE, yani
+        dosya OLUŞTURULURKEN dolduruluyordu; yani "şu an kullanımda"
+        anlamına gelmiyor, "bu süreçte üretilmiş son 40 sayfa" anlamına
+        geliyordu. 40 x 200 MB = 8 GB'a kadar indirilmiş PDF birikimi
+        hiçbir zaman temizlenemiyordu.
+
+        Doğrusu: koruma listesi gerçekten EKRANDA olan dosyaları tutmalı.
+        Sekme bir görüntüleyiciye girince korunur, başka yere çıkınca
+        veya sekme kapanınca serbest kalır."""
+        try:
+            url = url if isinstance(url, QUrl) else QUrl(str(url or ""))
+        except Exception:
+            url = QUrl("")
+        owned = getattr(self, "_owned_viewer_file", None)
+        if url is not None and pdf_viewer.is_viewer_url(url):
+            try:
+                path = url.toLocalFile()
+            except Exception:
+                path = ""
+            if path and owned != path:
+                if owned:
+                    pdf_viewer.unmark_viewer_file(owned)
+                pdf_viewer.mark_viewer_file(path)
+                self._owned_viewer_file = path
+        elif owned:
+            pdf_viewer.unmark_viewer_file(owned)
+            self._owned_viewer_file = None
+
     def cleanup(self):
         self._close_all_permission_popups()
+        self._disconnect_find_focus()
+        owned = getattr(self, "_owned_viewer_file", None)
+        if owned:
+            pdf_viewer.unmark_viewer_file(owned)
+            self._owned_viewer_file = None
         self.close_devtools()
         if self.web_page is not None:
             self.web_page.setUrl(QUrl("about:blank")) 

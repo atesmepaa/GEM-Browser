@@ -1,6 +1,40 @@
 import os
 import sys
 
+# --- Doğrudan betik olarak çalıştırma desteği ---------------------------
+# `python3 /usr/lib/gem-browser/gem_browser/main.py <pdf>` çağrısında Python
+# sys.path[0]'e betiğin KENDİ dizinini (…/gem_browser) koyar, paketin ÜST
+# dizinini değil. Bu yüzden alt satırdaki `from gem_browser.settings import …`
+# ModuleNotFoundError ile patlıyor ve "Birlikte Aç" hiçbir şey açmıyordu.
+# .desktop dosyasındaki Exec satırı tam olarak bu biçimde yazıldığı için
+# dosya yöneticisinden gelen her tıklama sessizce başarısızdı.
+#
+# Burada paketin üst dizinini sys.path'e ekleyerek giriş noktasını
+# "nereye konursa konsun çalışır" hale getiriyoruz. -m ile çalıştırıldığında
+# da (gem-browser sarmalayıcısı) gereksizdir ama zararsız: yol zaten vardır.
+_PKG_PARENT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _PKG_PARENT not in sys.path:
+    sys.path.insert(0, _PKG_PARENT)
+
+
+# --- Kurulum doğrulama (PENCERE AÇMAZ) ---------------------------------
+# .desktop dosyasının Exec satırı, dosya yöneticisinin "Birlikte Aç"
+# akışında çalıştırdığı komuttur. O komut sessizce başarısız olursa
+# (ModuleNotFoundError vb.) kullanıcı "listede görünüyor ama tıklayınca
+# açılmıyor" durumuyla karşılaşır ve NEDENİ görünmez — Terminal=false
+# olduğu için stderr de bir yere düşmez.
+#
+# Bu bayrak, Exec satırındaki komutun gerçekten bu paketi başlatıp
+# başlatamadığını QApplication/PyQt YÜKLENMEDEN test eder (default_browser.py
+# `_linux_self_check`). QtWebEngine'i hiç initialize etmediği için ~30 ms'de
+# biter ve yan etkisizdir.
+if "--gem-self-check" in sys.argv[1:2]:
+    try:
+        from gem_browser.settings import BrowserSettings  # noqa: F401
+    except Exception:
+        sys.exit(1)
+    sys.exit(0)
+
 # ÖNEMLİ: QTWEBENGINE_CHROMIUM_FLAGS, QApplication (dolayısıyla QtWebEngine)
 # ilk kez initialize edilmeden ÖNCE ortam değişkeni olarak set edilmiş
 # olmalı — bu yüzden bu blok, PyQt importlarından bile önce, dosyanın en
@@ -10,6 +44,14 @@ import sys
 # "yeniden başlatma gerekiyor" şeklinde açıkça belirtir.
 from gem_browser.settings import BrowserSettings
 from gem_browser.paths import config_path
+
+# gem:// iç sayfaları (Ayarlar/İndirmeler/Geçmiş/Şifreler) için URL şeması
+# kaydı. QWebEngineUrlScheme.registerScheme() QApplication OLUŞTURULMADAN
+# ÖNCE çağrılmalıdır — bu yüzden en başta, PyQt6 widget importlarından
+# hemen sonra yer alıyor. İçerik QWebEngineUrlSchemeHandler ile ANLIK
+# üretilir; geçici dosya yazılmaz.
+from gem_browser.internal_pages import register_scheme as _register_gem_scheme
+_register_gem_scheme()
 
 _startup_settings = BrowserSettings()
 chromium_flags = []
@@ -57,11 +99,18 @@ if _startup_settings.current.get("hardware_acceleration", True):
     chromium_flags.append("--enable-gpu-rasterization")
     chromium_flags.append("--enable-zero-copy")
     chromium_flags.append("--enable-smooth-scrolling")
-    # Videolar tıklama beklemeden otomatik oynasın (TikTok/Instagram akışları)
-    chromium_flags.append("--autoplay-policy=no-user-gesture-required")
     # Bilinen renderer çökmesi hafifletmesi: /dev/shm dolu olduğu durumda
     # paylaşılan bellek segmenti çökmelere yol açabiliyor.
     chromium_flags.append("--disable-dev-shm-usage")
+
+# Otomatik oynatma politikası: bu bayrak TİKLANMA beklemez (TikTok/Instagram
+# akışları) Chromium'un varsayılanıdır ve sitelerin veri indirmesini
+# tetikleyebilir. Bu yüzden "media_autoplay" AYARINA bağlıdır.
+# Daha önce yanlışlıkla "hardware_acceleration" bloğunun içindeydi; böylece
+# kullanıcının Ayarlar'daki "otomatik oynatma" anahtarı hiç okunmuyor,
+# seçenek ne olursa olsun otomatik oynatma daima açık kalıyordu.
+if _startup_settings.current.get("media_autoplay", False):
+    chromium_flags.append("--autoplay-policy=no-user-gesture-required")
 
 # --- DRM (Widevine): CDM varsa QtWebEngine'e bildir ---
 def _find_widevine_cdm():
@@ -89,14 +138,22 @@ if _widevine_cdm:
     # Widevine'ı buradan yükler (DRM içerik: Netflix/Spotify/Disney+ tarzı).
     chromium_flags.append(f"--widevine-path={os.path.dirname(_widevine_cdm)}")
 
-# Eğer listemizde flag varsa bunları işletim sistemine bildir
+# Eğer listemizde flag varsa bunları işletim sistemine bildir.
+# Mevcut değer DEĞİŞTİRİLMEZ, EKLENİR: dağıtım/AppImage sarmalayıcısı ya da
+# sistem geneli ayar bu değişkene bayrak enjekte edebiliyor (ör. bozuk GPU
+# sisteminde --disable-gpu, kısıtlı ortamda --no-sandbox). Üzerine yazmak
+# o bayrakları sessizce siliyordu.
 if chromium_flags:
-    os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = " ".join(chromium_flags)
+    _existing_flags = os.environ.get("QTWEBENGINE_CHROMIUM_FLAGS", "").strip()
+    os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = (
+        (_existing_flags + " ") if _existing_flags else "") + " ".join(chromium_flags)
 
 from PyQt6.QtWidgets import QApplication
+from PyQt6.QtCore import QUrl
 from PyQt6.QtNetwork import QLocalServer, QLocalSocket
 from gem_browser.window import MainWindow, _active_windows
 from gem_browser.router import resolve_url
+from gem_browser.default_browser import ensure_file_associations_registered
 
 # Tek örnek (single instance) anahtarı: varsayılan tarayıcı olarak çalışırken
 # her dış bağlantı tıklaması yeni bir process başlatıyordu; ikinci örnek hem
@@ -106,29 +163,111 @@ from gem_browser.router import resolve_url
 _INSTANCE_KEY = "gem_browser_single_instance"
 
 
+def _local_file_path(text: str) -> str:
+    """Verilen metin VAR OLAN bir yerel dosya yolunu gösteriyorsa mutlak
+    yolunu döner, yoksa boş string döner.
+
+    Neden ayrı bir fonksiyon: dosya yöneticileri "Birlikte Aç" (Open With)
+    ile uygulamayı çalıştırırken DÜZ YOL değil, çoğunlukla URI gönderir
+    (örn. `file:///home/kullanici/belge.pdf` — .desktop dosyasındaki %u
+    alan kodu böyle davranır). `os.path.exists("file:///...")` her zaman
+    False döndüğü için PDF, dosya yöneticisinden geldiğinde "bulunamadı"
+    sanılıp arama sorgusuna dönüşüyordu. QUrl.toLocalFile() ayrıca %20 gibi
+    percent-kodlamalarını da çözer (yol boşluk içerdiğinde bu şart)."""
+    text = (text or "").strip()
+    if not text:
+        return ""
+    if text.lower().startswith("file:"):
+        local = QUrl(text).toLocalFile()
+    elif text.startswith("/") or text.startswith("~"):
+        local = os.path.expanduser(text)
+    else:
+        return ""
+    if not local:
+        return ""
+    try:
+        if os.path.exists(local):
+            return os.path.abspath(local)
+    except OSError:
+        return ""
+    return ""
+
+
 def _forward_to_running_instance(url_text: str) -> bool:
     """Çalışan bir GEM Browser örneği varsa URL'yi ona iletir; True dönerse
-    bu süreç hiç pencere açmadan çıkmalıdır."""
-    sock = QLocalSocket()
-    sock.connectToServer(_INSTANCE_KEY)
-    if not sock.waitForConnected(300):
-        return False
-    sock.write((url_text or "").encode("utf-8"))
-    sock.flush()
-    sock.waitForBytesWritten(300)
-    sock.disconnectFromServer()
-    if sock.state() == QLocalSocket.LocalSocketState.ConnectedState:
-        sock.waitForDisconnected(300)
-    return True
+    bu süreç hiç pencere açmadan çıkmalıdır.
+
+    300 ms TEK BAĞLANTI DENEMESİ YETERSİZDİ: sistem yavaşken (ağ diskli,
+    yük altında, QtWebEngine tam initialize oluyorken) çalışan örnek
+    yanlışlıkla "yok" sayılıyor ve bu süreç İKİNCİ BİR TAM ÖRNEK açıyordu.
+    Aynı profil kilidi için çekişen ikinci örnek "Database IO error" verip
+    sonsuza kadar boşta kalıyor (kullanıcı "uzun süre bekliyor, açılmıyor"
+    diyordu). İki deneme + toplam ~800 ms, geçici gecikmeleri yutuyor ama
+    kullanıcıyı gözle görülür şekilde bekletmiyor."""
+    for attempt in (300, 500):
+        sock = QLocalSocket()
+        sock.connectToServer(_INSTANCE_KEY)
+        if sock.waitForConnected(attempt):
+            try:
+                sock.write((url_text or "").encode("utf-8"))
+                sock.flush()
+                sock.waitForBytesWritten(500)
+                sock.disconnectFromServer()
+                if sock.state() == QLocalSocket.LocalSocketState.ConnectedState:
+                    sock.waitForDisconnected(500)
+            except Exception:
+                pass  # gönderim başarısız olsa bile süreç YALNIZCA
+                  # bu dosyayı açmaya çalışıyordu; çıkması yine de doğru.
+            return True
+        sock.abort()
+    return False
 
 
-def _start_instance_server(app: QApplication) -> None:
+# Dinleyen QLocalServer'ı TUTAN REFERANS — kritik.
+#
+# NEDEN: `server = QLocalServer()` fonksiyon içinde yerel değişkendi. Python
+# GC, referans sayacı düşünce nesneyi yok eder; QLocalServer C++ tarafında
+# listen() ile açtığı UNIX soketi de kapanır. Yani fonksiyon DÖNDÜKTEN SONRA
+# "çalışan örnek" soketi ortadan kalkıyor ve `_forward_to_running_instance()`
+# her seferinde başarısız oluyor. Ölçüldü: `_start_instance_server(app)`
+# çağrısından hemen sonra bağlantı kurulabiliyor, `gc.collect()` sonrası ise
+# KURULAMIYOR.
+#
+# SONUÇ (kullanıcıya görünen hata): "Birlikte Aç" ile PDF açıldığında ikinci
+# bir TAM örnek açılıyor, o da aynı QtWebEngine profiline erişmeye çalışıyor
+# ve "Failed to delete the database: Database IO error" vererek sonsuza
+# kadar boşta (ppoll) kalıyor — kullanıcı "uzun süre bekliyor, PDF hiç
+# açılmıyor" diyordu. Tek örnek mekanizması hiç çalışmamış.
+_instance_server = None
+
+
+def _start_instance_server(app: QApplication) -> bool:
     """Bu süreç 'birincil' örnek olarak dinlemeye başlar; sonraki örneklerden
-    gelen URL'ler son pencerede yeni sekme olarak açılır."""
-    server = QLocalServer()
-    QLocalServer.removeServer(_INSTANCE_KEY)  # çökmüş örneğin artığı varsa temizle
+    gelen URL'ler son pencerede yeni sekme olarak açılır.
+
+    True: bu süreç dinliyor (birincil). False: başka bir süreç dinliyor."""
+    global _instance_server
+    _instance_server = QLocalServer()
+    server = _instance_server
+
+    # Yalnızca GERÇEKTEN ölü bir artığı temizle. `removeServer` çalışan bir
+    # örneğin soketini de siler; iki süreç aynı anda başladığında ikisi de
+    # kendini "birincil" sanabilirdi. Sıralama: önce bağlanmayı DENE, ancak
+    # bağlanılamıyorsa artığı temizle ve yeniden dinlemeye başla.
+    probe = QLocalSocket()
+    probe.connectToServer(_INSTANCE_KEY)
+    if probe.waitForConnected(250):
+        probe.abort()
+        # Gerçekten çalışan bir örnek var — bu süreç yalnızca ileteç olacak.
+        # (main() bu durumda zaten çoktan çıkmış olmalı.)
+        _instance_server = None
+        server.deleteLater()
+        return False
+
+    QLocalServer.removeServer(_INSTANCE_KEY)  # ölü artık varsa temizle
     if not server.listen(_INSTANCE_KEY):
-        return
+        _instance_server = None
+        return False
     buffers = {}
 
     def _handle_message(text: str):
@@ -137,7 +276,13 @@ def _start_instance_server(app: QApplication) -> None:
         if win is None:
             return
         if text:
-            win.add_new_tab(resolve_url(text))
+            local = _local_file_path(text)
+            if local:
+                # Dosya yöneticisinden gelen PDF/görsel: doğrudan file://
+                # gezinmek yerine iç PDF.js görüntüleyicisinde açılır.
+                win._open_local_path(local, tab=win.add_new_tab(QUrl("about:blank")))
+            else:
+                win.add_new_tab(resolve_url(text))
         win.show()
         win.raise_()
         win.activateWindow()
@@ -160,6 +305,7 @@ def _start_instance_server(app: QApplication) -> None:
         conn.disconnected.connect(_on_disconnected)
 
     server.newConnection.connect(_on_new_connection)
+    return True
 
 
 def main() -> None:
@@ -174,17 +320,45 @@ def main() -> None:
     if _forward_to_running_instance(target_url):
         sys.exit(0)
 
-    _start_instance_server(app)
+    # Bu süreç "birincil" oldu: dinlemeye başla. _start_instance_server
+    # artık referansı modül seviyesinde TUTTUĞU için soket süresiz açık
+    # kalır (önceden GC ile yok oluyordu).
+    if not _start_instance_server(app):
+        # Birincil olamadıysak (başka bir süreç dinliyor) pencere açmak
+        # profil kilidi çekişmesi demek. Kullanıcıya bunu sessizce
+        # bırakmak yerine mevcut örneğe bir kez daha uğraşıp, o da
+        # başarısız olursa anlaşılır bir mesajla çık.
+        if _forward_to_running_instance(target_url):
+            sys.exit(0)
+        print("GEM Browser zaten çalışıyor, ancak pencere açılamadı. "
+              "Açık olan pencereye geçmeyi deneyin.", file=sys.stderr)
+        sys.exit(1)
+
+    # Dosya ilişkilendirmesi kaydını (örn. "Birlikte Aç" listesinde görünme)
+    # sessizce tazele. Kullanıcı onayı GEREKMEZ ve varsayılan tarayıcı
+    # durumuna dokunmaz. Pencere gösterildikten SONRA, event loop'a
+    # devredilerek çalışır: yavaş olsa bile pencereyi geciktirmez.
+    from PyQt6.QtCore import QTimer
+    QTimer.singleShot(0, ensure_file_associations_registered)
 
     window = MainWindow()
-    _active_windows.append(window)
+    # NOT: _active_windows kaydı MainWindow.__init__ içinde yapılır; burada
+    # tekrar eklemek pencereyi listede iki kez buluyordu ve closeEvent tek
+    # kopyayı sildiği için kapanmış pencere listede kalıyordu.
 
     # MainWindow varsayılan olarak boş bir sekme açar, biz o sekmeyi dışarıdan
-    # gelen linke yönlendiriyoruz:
+    # gelen linke yönlendiriyoruz. Dosya yöneticisinden gelen YEREL DOSYALAR
+    # (PDF vb.) router.resolve_url() ile düz file:// sayfası olarak açılıyordu
+    # (Chromium'un PDF eklentisi olmadığı için boş/bozuk ekran); bunlar
+    # MainWindow._open_local_path ile iç PDF.js görüntüleyicisine yönlendirilir.
     if target_url:
-        tab = window.current_tab()
-        if tab is not None and getattr(tab, "view", None) is not None:
-            tab.view.setUrl(resolve_url(target_url))
+        local = _local_file_path(target_url)
+        if local:
+            window._open_local_path(local)
+        else:
+            tab = window.current_tab()
+            if tab is not None and getattr(tab, "view", None) is not None:
+                tab.view.setUrl(resolve_url(target_url))
 
     # Kullanıcı son kapatışta maksimize bıraktıysa tam ekran boyutunda
     # (maximized) aç; aksi halde kayıtlı normal pencere boyutu zaten

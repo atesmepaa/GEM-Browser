@@ -40,14 +40,17 @@ Tor Browser tercih edilmelidir. Kullanıcı isterse (Ayarlar'da host/port doldur
 modül hiç devreye girmez (bkz. window.py:_apply_vpn).
 """
 
+import http.client
 import os
 import shutil
 import socket
 import subprocess
 import sys
 import tempfile
+import urllib.request
 
 from PyQt6.QtCore import QObject, QThread, pyqtSignal
+from PyQt6.QtNetwork import QNetworkProxy
 
 
 def find_tor_binary() -> str:
@@ -62,6 +65,144 @@ def _free_tcp_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
         return s.getsockname()[1]
+
+
+def _recv_exact(sock: socket.socket, count: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < count:
+        chunk = sock.recv(count - len(buf))
+        if not chunk:
+            raise OSError("SOCKS5 bağlantısı erken kapandı")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def _socks5_connect(proxy_host: str, proxy_port: int, target_host: str,
+                    target_port: int, timeout: float = 30.0) -> socket.socket:
+    """RFC 1928 SOCKS5 CONNECT (ATYP=0x03 domain adı ile uzak DNS çözümlemesi —
+    yerel DNS sızıntısını önler)."""
+    sock = socket.create_connection((proxy_host, int(proxy_port)), timeout=timeout)
+    try:
+        sock.sendall(b"\x05\x01\x00")
+        greeting = _recv_exact(sock, 2)
+        if greeting[0] != 5 or greeting[1] != 0:
+            raise OSError("SOCKS5 el sıkışması başarısız")
+        host_bytes = target_host.encode("idna")
+        if len(host_bytes) > 255:
+            raise OSError("Hedef host adı çok uzun")
+        req = (b"\x05\x01\x00\x03"
+               + bytes([len(host_bytes)])
+               + host_bytes
+               + int(target_port).to_bytes(2, "big"))
+        sock.sendall(req)
+        resp = _recv_exact(sock, 4)
+        if resp[0] != 5 or resp[1] != 0:
+            raise OSError(f"SOCKS5 bağlantı hatası (kod: {resp[1]})")
+        atyp = resp[3]
+        if atyp == 1:
+            _recv_exact(sock, 4 + 2)
+        elif atyp == 3:
+            alen = _recv_exact(sock, 1)[0]
+            _recv_exact(sock, alen + 2)
+        elif atyp == 4:
+            _recv_exact(sock, 16 + 2)
+        else:
+            raise OSError("Bilinmeyen SOCKS5 adres tipi")
+        return sock
+    except Exception:
+        sock.close()
+        raise
+
+
+class _Socks5HTTPConnection(http.client.HTTPConnection):
+    def __init__(self, proxy_host, proxy_port, host, port=None,
+                 timeout=socket._GLOBAL_DEFAULT_TIMEOUT, **kwargs):
+        super().__init__(host, port=port, timeout=timeout, **kwargs)
+        self._proxy_host = proxy_host
+        self._proxy_port = proxy_port
+
+    def connect(self):
+        t = (30.0 if self.timeout is socket._GLOBAL_DEFAULT_TIMEOUT or self.timeout is None
+             else float(self.timeout))
+        self.sock = _socks5_connect(
+            self._proxy_host, self._proxy_port, self.host, self.port or 80, timeout=t)
+        if self._tunnel_host:
+            self._tunnel()
+
+
+class _Socks5HTTPSConnection(http.client.HTTPSConnection):
+    def __init__(self, proxy_host, proxy_port, host, port=None, context=None,
+                 timeout=socket._GLOBAL_DEFAULT_TIMEOUT, **kwargs):
+        super().__init__(host, port=port, context=context, timeout=timeout, **kwargs)
+        self._proxy_host = proxy_host
+        self._proxy_port = proxy_port
+
+    def connect(self):
+        t = (30.0 if self.timeout is socket._GLOBAL_DEFAULT_TIMEOUT or self.timeout is None
+             else float(self.timeout))
+        raw_sock = _socks5_connect(
+            self._proxy_host, self._proxy_port, self.host, self.port or 443, timeout=t)
+        try:
+            if self._tunnel_host:
+                self.sock = raw_sock
+                self._tunnel()
+                server_hostname = self._tunnel_host
+            else:
+                server_hostname = self.host
+            self.sock = self._context.wrap_socket(raw_sock, server_hostname=server_hostname)
+        except Exception:
+            raw_sock.close()
+            raise
+
+
+class _Socks5Handler(urllib.request.HTTPHandler, urllib.request.HTTPSHandler):
+    def __init__(self, proxy_host: str, proxy_port: int, context=None):
+        urllib.request.HTTPHandler.__init__(self)
+        urllib.request.HTTPSHandler.__init__(self, context=context)
+        self._proxy_host = proxy_host
+        self._proxy_port = proxy_port
+
+    def http_open(self, req):
+        return self.do_open(
+            lambda host, **kw: _Socks5HTTPConnection(
+                self._proxy_host, self._proxy_port, host, **kw),
+            req,
+        )
+
+    def https_open(self, req):
+        return self.do_open(
+            lambda host, **kw: _Socks5HTTPSConnection(
+                self._proxy_host, self._proxy_port, host, **kw),
+            req,
+            context=self._context,
+        )
+
+
+def urlopen_with_proxy(req, timeout: float = 30.0, context=None):
+    """Uygulama genelinde aktif bir SOCKS5 proxy (Tor / kullanıcı VPN'i) varsa
+    urllib isteğini o proxy üzerinden (uzak DNS çözümlemesiyle) geçirir.
+    Proxy aktifken bağlantı başarısız olursa doğrudan bağlantıya DÜŞMEZ
+    (fail-closed: gerçek IP sızıntısını önler)."""
+    proxy_host = ""
+    proxy_port = 0
+    try:
+        app_proxy = QNetworkProxy.applicationProxy()
+        if (app_proxy is not None
+                and app_proxy.type() == QNetworkProxy.ProxyType.Socks5Proxy
+                and app_proxy.hostName()
+                and app_proxy.port() > 0):
+            proxy_host = app_proxy.hostName()
+            proxy_port = int(app_proxy.port())
+    except Exception:
+        proxy_host = ""
+        proxy_port = 0
+
+    if proxy_host and proxy_port > 0:
+        opener = urllib.request.build_opener(
+            _Socks5Handler(proxy_host, proxy_port, context=context)
+        )
+        return opener.open(req, timeout=timeout)
+    return urllib.request.urlopen(req, timeout=timeout, context=context)
 
 
 class _TorWorker(QObject):
@@ -268,16 +409,38 @@ class TorVpnManager(QObject):
             self._worker = None
 
     def _on_progress(self, pct):
+        # _on_connected/_on_failed ile AYNI koruma: disconnect() sonrası
+        # tekrar connect() edilmişse, ölü işçiden kuyrukta gelen ilerleme
+        # sinyali yeni bağlantının yüzdesini yanlışlıkla değiştiriyor
+        # (VPN düğmesi ölü bir yüzdede takılı kalıyordu).
+        if not self._worker_is_current():
+            return
         if self._connecting:
             self.status_changed.emit("connecting", pct)
 
+    def _worker_is_current(self):
+        """Bu sinyal HANGİ işçiden geldi? (self.sender() kontrolü)
+
+        disconnect() _thread/_worker referanslarını HEMEN boşaltır ve
+        "disconnected" yayınlar, ama ölen işçinin kuyruğa alınmış 'connected'
+        sinyali SONRA teslim edilebilir. Onu uygularsak is_connected yeniden
+        True olur ve window.py kapanmakta olan bir Tor sürecine SOCKS5 proxy
+        kurar — tüm sayfa trafiği açıkçası sebepsiz başarısız olur.
+        Bu yüzden yalnız hâlâ "aktif" olan işçinin sinyalleri uygulanır."""
+        sender = self.sender()
+        return sender is not None and sender is self._worker
+
     def _on_connected(self, socks_port):
+        if not self._worker_is_current():
+            return  # eski/ölü işçi: sessizce yoksay
         self._connecting = False
         self.socks_port = socks_port
         self.is_connected = True
         self.status_changed.emit("connected", 100)
 
     def _on_failed(self, message):
+        if not self._worker_is_current():
+            return  # eski/ölü işçi: sessizce yoksay
         self._connecting = False
         self.is_connected = False
         self.socks_port = None
