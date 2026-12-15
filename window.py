@@ -4,27 +4,50 @@ import time
 import shutil
 import secrets
 import subprocess
-from PyQt6.QtNetwork import QNetworkProxy
 from PyQt6.QtWidgets import (
     QMainWindow, QTabWidget, QTabBar, QVBoxLayout, QHBoxLayout, QWidget,
     QLabel, QLineEdit, QToolBar, QToolButton, QMenu, QDialog, QApplication,
-    QFileDialog, QInputDialog
+    QFileDialog, QInputDialog, QScrollArea, QFrame, QSizePolicy, QWidgetAction
 )
 from PyQt6.QtWebEngineCore import QWebEngineProfile, QWebEngineScript, QWebEngineSettings, QWebEnginePage
-from PyQt6.QtCore import QUrl, Qt, QTimer, QThread, pyqtSignal, QSize, QEvent
+from PyQt6.QtCore import QUrl, Qt, QTimer, QSize, QEvent
 from PyQt6.QtGui import QAction, QIcon, QKeySequence, QColor, QPixmap
 try:
     from PyQt6.QtPrintSupport import QPrinter, QPrintDialog
 except ImportError:
+    log.exception("ImportError — beklenmeyen hata (sessizce yutuldu)")
     QPrinter = QPrintDialog = None  # çok nadir: QtPrintSupport paketi yok
 
+# Görünüm verileri (QSS + uygulama simgesi) ayrı dosyada.
+from gem_browser.styles import (   # noqa: E402,F401
+    _ICON_SIZES,
+    _load_app_icon,
+)
+from gem_browser.styles import build_style as gem_build_style   # noqa: E402
+from gem_browser.styles import palette as gem_styles_palette   # noqa: E402
+from gem_browser.i18n import t as _t   # noqa: E402
+from gem_browser.window_chrome import AddressBar, MenuZoomRow   # noqa: E402
+
+
+# Eylem beyaz listeleri ayrı dosyada.
+from gem_browser.internal_actions import (   # noqa: E402,F401
+    _BOOKMARK_ACTIONS,
+    _INTERNAL_PAGE_ACTIONS,
+    _INTERNAL_PAGE_ACTION_MAP,
+    _internal_action_allowed,
+)
+
 from gem_browser import icons as gem_icons
-from gem_browser.tor_vpn import TorVpnManager
+from gem_browser.proxy_guard import guard as proxy_guard, vpn_proxy_active
+from gem_browser.tor_vpn import shared_vpn_manager
 from gem_browser.url_suggestions import gather_local_suggestions, RemoteSuggester, SuggestionPopup
 from gem_browser.browser_tab import BrowserTab, _is_trusted_temp_file_url
 from gem_browser.router import resolve_url, build_search_url, search_engine_label
-from gem_browser.new_tab import get_new_tab_url, load_bookmarks, save_bookmarks
+from gem_browser.new_tab import get_new_tab_url
 from gem_browser import new_tab as gem_new_tab
+# Favorilerin klasörlü deposu (bookmarks.py); new_tab.load_bookmarks yalnız
+# KÖK seviyedeki düz listeyi döndürür (yeni sekme sayfası için).
+from gem_browser import bookmarks as gem_bookmarks
 from gem_browser.adblock import AdblockInterceptor
 from gem_browser import filter_lists
 from gem_browser.password_manager import (
@@ -37,7 +60,7 @@ from gem_browser.downloads import DownloadManager
 from gem_browser import paths as gem_paths
 from gem_browser import pdf_viewer
 from gem_browser.modern_popup import (
-    show_modern_info, show_modern_confirm, _run_overlay
+    show_modern_action, show_modern_info, show_modern_confirm, show_modern_choice
 )
 from gem_browser import history as gem_history
 from gem_browser import default_browser as gem_default_browser
@@ -46,60 +69,49 @@ from gem_browser import session as gem_session
 from gem_browser.tab_widgets import (
     _LeftAlignedTabStyle, _PlusToolButton, _TabPreviewPopup, ProgressTabBar,
     _CollapsibleSidebar, _SidebarTabRow, BookmarkDialog, TabSearchDialog,
+    TabStack,
 )
 from gem_browser import internal_pages as gem_internal_pages
+from gem_browser import extensions as gem_extensions
+from gem_browser.window_features import WindowFeaturesMixin, start_extensions
+from gem_browser.window_setup import SETUP_URL, WindowSetupMixin
+
+from gem_browser.paths import log  # noqa: E402
 
 _active_windows = []
+
+
+# ---------------------------------------------------------------------------
+# Pencere yerleşimi (Chrome düzeni)
+# ---------------------------------------------------------------------------
+# Üstten aşağı:  [ ÜST BOŞLUK (16px, sürüklenebilir) ]
+#                 [ SEKME ÇUBUĞU (boş alandan sürüklenebilir) ]
+#                 [ ARAÇ ÇUBUĞU: geri/ileri/yenile + URL + kenar/menü ]
+#                 [ FAVORİLER ÇUBUĞU (varsayılan gizli) ]
+#                 [ içerik ]
+#
+# Pencere YERLEŞİK DEKORASYONLU: başlık çubuğu, küçült/büyüt/kapat
+# düğmeleri ve kenar boyutlandırma işletim sisteminin pencere yöneticisine
+# aittir. Uygulama yalnız içerik satırlarını ve sekme şubunu kendi yönetir;
+# sekme şeridinin boş alanı ile üst boşluk da `startSystemMove()` ile WM'ye
+# devredilir (Chrome/Firefox davranışı). Başlık metni setWindowTitle ile
+# verilir — görev çubuğu ve pencere listesi bunu kullanır.
+
+
+# Yerleşim yardımcıları (çerçeve sınıfları) ayrı dosyada.
+# Dışarıdan yine buradan erişilebilmesi için yeniden dışa aktarılır.
+from gem_browser.window_chrome import (   # noqa: E402,F401
+    _DragStrip,
+    _LayoutRow,
+    _TitleDragFilter,
+    _TitleRow,
+    _ToolbarShim,
+)
+
+
 # gemaction eylem adları — beyaz listeler. Kanal internet'e açık değil
 # ama yine de "bilinmeyen eylem = sessizce yok sayılır" kuralı korunur:
 # bir sayfa ya da eklenti istediği ismi çalıştıramaz.
-_BOOKMARK_ACTIONS = frozenset({"request_add_bookmark", "request_remove_bookmark",
-                               "request_edit_bookmark"})
-_INTERNAL_PAGE_ACTIONS = frozenset({
-    "cancel",
-    # ayarlar
-    "save_settings", "pick_background", "clear_data", "set_default_browser",
-    # indirmeler
-    "toggle_download", "cancel_download", "open_path", "show_in_folder",
-    "clear_downloads",
-    # geçmiş
-    "open_url", "clear_history",
-    # şifreler
-    "unlock_vault", "add_password", "delete_password", "reveal_password",
-    "change_password", "import_passwords_csv", "export_passwords_csv",
-})
-
-# Sayfa BAŞINA yetki haritası. _INTERNAL_PAGE_ACTIONS "bu eylem var mı?"
-# sorusunu yanıtlar; bu tablo "BU SAYFA bu eylemi gönderebilir mi?" sorusunu
-# yanıtlar. İkisi gereklidir: yalnız global liste kullanılırsa gem://history
-# parola kasasını dışa aktarabilir ve yeni sekme / PDF görüntüleyici
-# (saldırgan içeriği işleyen sayfalar) kasa yetkilerine erişir.
-# "cancel" tüm sayfalarda geçerlidir.
-_INTERNAL_PAGE_ACTION_MAP = {
-    "settings": frozenset({
-        "cancel", "save_settings", "pick_background", "clear_data",
-        "set_default_browser",
-    }),
-    "downloads": frozenset({
-        "cancel", "toggle_download", "cancel_download", "open_path",
-        "show_in_folder", "clear_downloads",
-    }),
-    "history": frozenset({"cancel", "open_url", "clear_history"}),
-    "passwords": frozenset({
-        "cancel", "unlock_vault", "add_password", "delete_password",
-        "reveal_password", "change_password", "import_passwords_csv",
-        "export_passwords_csv",
-    }),
-}
-
-
-def _internal_action_allowed(host: str, action: str) -> bool:
-    """Bu gem:// sayfası bu eylemi çalıştırabilir mi?
-
-    host boşsa (sayfa gem:// değilse, ör. yeni sekme ya da PDF
-    görüntüleyici) HİÇBİR iç eylem kabul edilmez — bu sayfalar yalnız
-    _BOOKMARK_ACTIONS üzerinden konuşur."""
-    return action in _INTERNAL_PAGE_ACTION_MAP.get(host or "", frozenset())
 # downloadRequested sinyalinin bağlandığı profiller: aynı paylaşılan profile
 # N pencere de bağlanırsa tek indirme isteği N kez işlenir ve N ayrı "Dosyayı
 # Kaydet" diyaloğu açılır. Her profile yalnızca İLK pencere bağlanır; o
@@ -118,6 +130,8 @@ _interceptor_owner = {}
 # sahipliği gibi) ana pencereyi de görmek zorunda.
 _live_windows = []
 _startup_session_checked = False
+# Diske en son yazılan sekme listesi (değişmediyse yeniden yazılmaz).
+_last_saved_session = None
 _normal_profile = None
 
 
@@ -152,15 +166,6 @@ def _is_new_tab_page_url(url_str: str) -> bool:
     return _is_gem_internal_page(url_str) and "gem_browser_new_tab" in url_str
 
 
-def _transparent_icon(w: int, h: int) -> QIcon:
-    """Şeffaf dolgu ikonu: QLineEdit aksiyon ikonları alana yapışık
-    çizildiğinden, kenarlardan içeride durmaları için boşluk aksiyonu."""
-    pm = QPixmap(w, h)
-    pm.fill(Qt.GlobalColor.transparent)
-    icon = QIcon()
-    icon.addPixmap(pm)
-    return icon
-
 def _cleanup_storage_if_requested():
     """'Kapanışta temizle' bayrağı varsa localStorage/IndexedDB/Session
     Storage dizinlerini siler — profil YARATILMADAN önce çağrılmalı
@@ -172,6 +177,7 @@ def _cleanup_storage_if_requested():
     try:
         os.remove(flag)
     except OSError:
+        log.exception("OSError — beklenmeyen hata (sessizce yutuldu)")
         pass
     storage = gem_paths.config_path("webprofile")
     for sub in ("Local Storage", "Session Storage", "IndexedDB"):
@@ -182,13 +188,12 @@ def _get_shared_normal_profile() -> QWebEngineProfile:
     global _normal_profile
     if _normal_profile is None:
         _cleanup_storage_if_requested()
-        profile = QWebEngineProfile("gem_browser_profile")
-        profile.setPersistentCookiesPolicy(QWebEngineProfile.PersistentCookiesPolicy.ForcePersistentCookies)
         storage_dir = gem_paths.config_path("webprofile")
         cache_dir = gem_paths.config_path("webcache")
         os.makedirs(storage_dir, exist_ok=True)
         os.makedirs(cache_dir, exist_ok=True)
-        profile.setPersistentStoragePath(storage_dir)
+        profile, extensions_supported = gem_extensions.create_profile(storage_dir)
+        profile.setPersistentCookiesPolicy(QWebEngineProfile.PersistentCookiesPolicy.ForcePersistentCookies)
         profile.setCachePath(cache_dir)
         profile.setHttpCacheType(QWebEngineProfile.HttpCacheType.DiskHttpCache)
         profile.setHttpCacheMaximumSize(100 * 1024 * 1024)
@@ -198,6 +203,8 @@ def _get_shared_normal_profile() -> QWebEngineProfile:
         # olduğu halde ikinci pencere çakışma yaratmaz.
         gem_internal_pages.install_handler(profile, _internal_page_context)
         _normal_profile = profile
+        if extensions_supported:
+            start_extensions(profile)
     return _normal_profile
 
 
@@ -214,215 +221,27 @@ def _internal_page_context() -> dict:
             return {}
         return {"settings": win.settings.current, "lang": win.lang}
     except (RuntimeError, AttributeError):
+        log.debug("AttributeError, RuntimeError — beklenen durum (sessizce yutuldu)", exc_info=True)
         return {}
 
-_ICON_SIZES = (16, 20, 24, 32, 48, 64, 128, 256)
-_logo_icon_cache = {}
 
-def _load_app_icon(accent_color: str = None) -> QIcon:
-    cache_key = accent_color or ""
-    cached = _logo_icon_cache.get(cache_key)
-    if cached is not None: return cached
+# Arka plan iş parçacıkları ayrı dosyada; dışarıdan erişim yine buradan.
+from gem_browser.window_threads import (   # noqa: E402,F401
+    BlocklistUpdateThread,
+    PdfFetchThread,
+)
 
-    if accent_color:
-        icon = gem_icons.tinted_logo_icon(accent_color)
-    else:
-        logo_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logo.png")
-        icon = QIcon()
-        if os.path.exists(logo_path):
-            source = QPixmap(logo_path)
-            if not source.isNull():
-                for size in _ICON_SIZES:
-                    icon.addPixmap(source.scaled(size, size, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
 
-    # Only cache a successfully produced icon. If the logo couldn't be
-    # loaded/tinted this time (e.g. file not ready yet, transient I/O
-    # error), leave the cache empty so the NEXT call retries from scratch
-    # instead of permanently freezing an empty QIcon for this accent color.
-    if not icon.isNull():
-        _logo_icon_cache[cache_key] = icon
+def _transparent_icon(w: int, h: int) -> QIcon:
+    """Şeffaf simge (dönen yükleniyor halkasına yer tutar)."""
+    pm = QPixmap(w, h)
+    pm.fill(Qt.GlobalColor.transparent)
+    icon = QIcon()
+    icon.addPixmap(pm)
     return icon
 
-DARK_STYLE = """
-    QMainWindow { background-color: #1a1a1a; }
-    QMainWindow::separator { width: 0px; height: 0px; border: none; }
-    QWidget { background-color: #1a1a1a; color: #d4d4d4; }
-    QWidget#tabsContainer { background-color: #1a1a1a; }
-    QScrollArea { background-color: #1a1a1a; border: none; }
-    QToolBar { background-color: #1a1a1a; border: none; border-bottom: 1px solid #262626; padding: 6px 8px; spacing: 4px; }
-    QToolBar QToolButton { background-color: transparent; border: none; border-radius: 8px; padding: 6px 10px; color: ACCENT_PLACEHOLDER; font-size: 16px; font-weight: bold; }
-    QToolBar QToolButton:hover { background-color: #2a2a2a; }
-    QToolBar QToolButton:pressed { background-color: #333333; }
-    QLineEdit { background-color: #242424; color: #ffffff; border: 1px solid #333333; border-radius: 16px; padding: 8px 16px; font-size: 13px; font-family: 'Segoe UI', 'Ubuntu', sans-serif; margin: 0px 10px; selection-background-color: ACCENT_PLACEHOLDER; }
-    QLineEdit:focus { border: 1px solid ACCENT_PLACEHOLDER; background-color: #2a2a2a; }
-    QTabWidget::pane { border: none; background: #1a1a1a; }
-    QTabBar { qproperty-drawBase: 0; border: none; background: transparent; padding: 12px 8px 12px 12px; }
-    QTabBar::tab { background: #242424; color: #909090; padding: 9px 14px; border-radius: 10px; margin-right: 6px; border: none; min-width: 60px; max-width: 200px; font-family: 'Segoe UI', 'Ubuntu', sans-serif; font-weight: 500; letter-spacing: 0.2px; }
-    QTabBar::tab:selected { background: #3b3b3b; color: #ffffff; font-weight: 600; }
-    QTabBar::tab:hover:!selected { background: #2c2c2c; color: #cfcfcf; }
-    QMenu { background-color: #242424; color: #ffffff; border: 1px solid #333333; border-radius: 10px; padding: 6px; }
-    QMenu::item { padding: 8px 22px; border-radius: 6px; }
-    QMenu::item:selected { background-color: ACCENT_PLACEHOLDER; color: ACCENT_TEXT_PLACEHOLDER; }
-    QMenu::separator { height: 1px; background: #333333; margin: 6px 8px; }
-    QDialog, QListWidget, QComboBox { background-color: #242424; color: #ffffff; border: 1px solid #333333; }
-    QDialog { border-radius: 10px; }
-    QListWidget { border-radius: 8px; }
-    QListWidget::item { padding: 6px; border-radius: 4px; }
-    QListWidget::item:selected { background-color: ACCENT_PLACEHOLDER; color: ACCENT_TEXT_PLACEHOLDER; }
-    QComboBox { border-radius: 6px; padding: 6px 10px; }
-    QPushButton { background-color: #2a2a2a; color: #ffffff; border: 1px solid #333333; padding: 8px 16px; border-radius: 8px; font-weight: 500; }
-    QPushButton:hover { background-color: #3b3b3b; border: 1px solid ACCENT_PLACEHOLDER; }
-    QPushButton:pressed { background-color: ACCENT_PLACEHOLDER; color: ACCENT_TEXT_PLACEHOLDER; }
-    QCheckBox { spacing: 8px; }
-    QCheckBox::indicator { width: 15px; height: 15px; border-radius: 4px; border: 1px solid #444444; background: #242424; }
-    QCheckBox::indicator:checked { background: ACCENT_PLACEHOLDER; border: 1px solid ACCENT_PLACEHOLDER; }
-    QScrollBar:vertical { background: #1a1a1a; width: 10px; margin: 0; }
-    QScrollBar::handle:vertical { background: #3a3a3a; border-radius: 5px; min-height: 24px; }
-    QScrollBar::handle:vertical:hover { background: #4a4a4a; }
-    QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0px; }
-    QHeaderView::section { background-color: #2a2a2a; color: ACCENT_PLACEHOLDER; padding: 6px; border: none; border-bottom: 1px solid #333333; }
-    QTableWidget { gridline-color: #2e2e2e; border-radius: 8px; }
-"""
 
-LIGHT_STYLE = """
-    QMainWindow { background-color: #f5f5f5; }
-    QMainWindow::separator { width: 0px; height: 0px; border: none; }
-    QWidget { background-color: #f5f5f5; color: #222222; }
-    QWidget#tabsContainer { background-color: #f5f5f5; }
-    QScrollArea { background-color: #f5f5f5; border: none; }
-    QToolBar { background-color: #f5f5f5; border: none; border-bottom: 1px solid #e6e6e6; padding: 6px 8px; spacing: 4px; }
-    QToolBar QToolButton { background-color: transparent; border: none; border-radius: 8px; padding: 6px 10px; color: ACCENT_PLACEHOLDER; font-size: 16px; font-weight: bold; }
-    QToolBar QToolButton:hover { background-color: #e0e0e0; }
-    QToolBar QToolButton:pressed { background-color: #d0d0d0; }
-    QLineEdit { background-color: #ffffff; color: #000000; border: 1px solid #cccccc; border-radius: 16px; padding: 8px 16px; font-size: 13px; font-family: 'Segoe UI', 'Ubuntu', sans-serif; margin: 0px 10px; selection-background-color: ACCENT_PLACEHOLDER; }
-    QLineEdit:focus { border: 1px solid ACCENT_PLACEHOLDER; background-color: #ffffff; }
-    QTabWidget::pane { border: none; background: #f5f5f5; }
-    QTabBar { qproperty-drawBase: 0; border: none; background: transparent; padding: 12px 8px 12px 12px; }
-    QTabBar::tab { background: #e6e6e6; color: #666666; padding: 9px 14px; border-radius: 10px; margin-right: 6px; border: none; min-width: 60px; max-width: 200px; font-family: 'Segoe UI', 'Ubuntu', sans-serif; font-weight: 500; letter-spacing: 0.2px; }
-    QTabBar::tab:selected { background: #ffffff; color: #000000; font-weight: 600; }
-    QTabBar::tab:hover:!selected { background: #d6d6d6; color: #222222; }
-    QMenu { background-color: #ffffff; color: #000000; border: 1px solid #cccccc; border-radius: 10px; padding: 6px; }
-    QMenu::item { padding: 8px 22px; border-radius: 6px; }
-    QMenu::item:selected { background-color: ACCENT_PLACEHOLDER; color: ACCENT_TEXT_PLACEHOLDER; }
-    QMenu::separator { height: 1px; background: #e0e0e0; margin: 6px 8px; }
-    QDialog, QListWidget, QComboBox { background-color: #ffffff; color: #000000; border: 1px solid #cccccc; }
-    QDialog { border-radius: 10px; }
-    QListWidget { border-radius: 8px; }
-    QListWidget::item { padding: 6px; border-radius: 4px; }
-    QListWidget::item:selected { background-color: ACCENT_PLACEHOLDER; color: ACCENT_TEXT_PLACEHOLDER; }
-    QComboBox { border-radius: 6px; padding: 6px 10px; }
-    QPushButton { background-color: #e0e0e0; color: #000000; border: 1px solid #cccccc; padding: 8px 16px; border-radius: 8px; font-weight: 500; }
-    QPushButton:hover { background-color: #d0d0d0; border: 1px solid ACCENT_PLACEHOLDER; }
-    QPushButton:pressed { background-color: ACCENT_PLACEHOLDER; color: ACCENT_TEXT_PLACEHOLDER; }
-    QCheckBox { spacing: 8px; }
-    QCheckBox::indicator { width: 15px; height: 15px; border-radius: 4px; border: 1px solid #bbbbbb; background: #ffffff; }
-    QCheckBox::indicator:checked { background: ACCENT_PLACEHOLDER; border: 1px solid ACCENT_PLACEHOLDER; }
-    QScrollBar:vertical { background: #f5f5f5; width: 10px; margin: 0; }
-    QScrollBar::handle:vertical { background: #cccccc; border-radius: 5px; min-height: 24px; }
-    QScrollBar::handle:vertical:hover { background: #bbbbbb; }
-    QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0px; }
-    QHeaderView::section { background-color: #e0e0e0; color: ACCENT_PLACEHOLDER; padding: 6px; border: none; border-bottom: 1px solid #cccccc; }
-    QTableWidget { gridline-color: #e0e0e0; border-radius: 8px; }
-"""
-
-class BlocklistUpdateThread(QThread):
-    finished_ok = pyqtSignal(int)
-    finished_err = pyqtSignal(str)
-    def run(self):
-        try:
-            self.finished_ok.emit(filter_lists.update_blocklist())
-        except filter_lists.BlocklistUpdateInProgress:
-            self.finished_err.emit("__IN_PROGRESS__")
-        except Exception as e:
-            self.finished_err.emit(str(e))
-
-    def stop(self, timeout_ms: int = 3000) -> bool:
-        """Thread'i durdur ve QThread nesnesinin yok edilmesini güvenli kıl.
-
-        Bu thread pencereye PARENT'lıdır; pencere kapanırken hâlâ
-        çalışıyorsa Qt "QThread: Destroyed while thread is still
-        running" uyarısı verip süreci düşürür. Sinyal koparmak thread'i
-        DURDURMAZ — bu yüzden burada her zaman wait() gerekiyor (eskiden
-        yalnızca son pencere kapanırken bekleniyordu; başka bir pencere
-        açıkken kapatılan pencere bu yüzden çökebiliyordu)."""
-        for sig in ("finished_ok", "finished_err"):
-            try:
-                getattr(self, sig).disconnect()
-            except (TypeError, RuntimeError):
-                pass
-        self.requestInterruption()
-        if self.wait(timeout_ms):
-            return True
-        # Sunucu yanıt vermiyorsa son çare: zorla durdur. Bu akış tamamen
-        # arka plan bir iş (reklam listesi) — yarım kalan güncelleme bir sonraki
-        # açılışta tekrar denenir, kayıp veri yok.
-        self.terminate()
-        self.wait(500)
-        return not self.isRunning()
-
-class PdfFetchThread(QThread):
-    """Uzak PDF'i Qt tarafında (CORS'suz) sessizce indirip yerel kopyanın
-    yolunu bildirir; görüntüleyici file:// üzerinden açar.
-
-    İptal: requestInterruption() çağrılırsa indirme bir sonraki 1 MB'lık
-    parçada kendiliğinden bırakılır (terminate() GEREKMEZ). Pencere
-    kapanırken thread'in QThread nesnesi pencerenin parçası olarak yok
-    edildiği için, hâlâ çalışan bir thread "QThread: Destroyed while
-    thread is still running" uyarısıyla süreci düşürürdü (abort)."""
-    done_ok = pyqtSignal(str, str)  # kaynak url, yerel yol
-    done_err = pyqtSignal(str, str)  # kaynak url, hata
-
-    def __init__(self, url: str, parent=None):
-        super().__init__(parent)
-        self._url = url
-
-    def run(self):
-        try:
-            path = pdf_viewer.fetch_pdf_to_temp(
-                self._url, cancel_check=self.isInterruptionRequested)
-        except pdf_viewer.PdfFetchInterrupted:
-            return  # iptal: kullanıcıya hata gösterme, sinyal de yayınlama
-        except Exception as exc:
-            self.done_err.emit(self._url, str(exc))
-            return
-        # İptal tam indirme sırasında geldiyse sonucu kullanıcıya gösterme.
-        if not self.isInterruptionRequested():
-            self.done_ok.emit(self._url, path)
-
-    def stop(self, timeout_ms: int = 1500) -> bool:
-        """Thread'i güvenle durdur; QThread yok edilmeden ÖNCE çağrılmalı.
-
-        Sinyallerden kopar, kesilme ister ve bekler. Zaman aşımına
-        uğrarsa (ör. soket recv'de takılı kalmış bir sunucu) terminate()
-        ile son çare olarak zorlar — aksi halde pencerenin yok edilmesi
-        abort'a yol açar. True: thread durdu, nesne güvenle yok edilebilir.
-        """
-        for sig in ("done_ok", "done_err"):
-            try:
-                getattr(self, sig).disconnect()
-            except (TypeError, RuntimeError):
-                pass
-        self.requestInterruption()
-        if self.wait(timeout_ms):
-            return True
-        self.terminate()
-        self.wait(500)
-        return not self.isRunning()
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-class MainWindow(QMainWindow):
+class MainWindow(WindowFeaturesMixin, WindowSetupMixin, QMainWindow):
     def __init__(self, profile=None, initial_url: QUrl = None):
         super().__init__()
         self.settings = BrowserSettings()
@@ -445,7 +264,7 @@ class MainWindow(QMainWindow):
         else:
             self.shared_profile = profile
             self.is_incognito = True
-            self._base_title = "GEM Browser 🕵️ (Gizli)" if self.lang == "tr" else "GEM Browser 🕵️ (Incognito)"
+            self._base_title = _t("window.gem_browser_incognito", self.lang)
             # Gizli profil normal profille PAYLAŞILMAZ, dolayısıyla
             # _get_shared_normal_profile'deki gem:// handler'ını da almaz.
             # Handler kurulmazsa Ayarlar/İndirmeler/Geçmiş menüleri
@@ -473,6 +292,7 @@ class MainWindow(QMainWindow):
             if x != -1 and y != -1:
                 self.move(x, y)
         except (TypeError, ValueError):
+            log.debug("TypeError, ValueError — beklenen durum (sessizce yutuldu)", exc_info=True)
             pass
         self.setWindowIcon(self._app_icon())
 
@@ -509,6 +329,10 @@ class MainWindow(QMainWindow):
         # gem:// indirmeler sayfasının canlı güncellenmesi
         self._gem_live_wired = False
         self._wire_internal_page_live_updates()
+        # VPN açıksa trafik, herhangi bir istek (engelleme listesi dahil)
+        # başlamadan engellenir; asıl bağlantıyı _apply_vpn kurar.
+        if self.settings.current.get("vpn_enabled", False) and not vpn_proxy_active():
+            proxy_guard.block(self._open_profiles())
         self._blocklist_thread = None
         self._load_and_maybe_update_blocklist()
         self._inject_cookie_banner_hider()
@@ -516,9 +340,12 @@ class MainWindow(QMainWindow):
         # Yerleşik VPN (Tor tabanlı) — bkz. gem_browser/tor_vpn.py için
         # neden "ücretsiz public proxy" yerine Tor kullanıldığının detaylı
         # açıklaması.
-        self.tor_vpn = TorVpnManager(self)
+        self.tor_vpn = shared_vpn_manager()
         self.tor_vpn.status_changed.connect(self._on_vpn_status_changed)
         self.tor_vpn.error.connect(self._on_vpn_error)
+        proxy_guard.settled.connect(self._on_proxy_settled)
+        self._vpn_card = None
+        self._setup_features()
 
         self.central_widget = QWidget(self)
         self.setCentralWidget(self.central_widget)
@@ -526,6 +353,9 @@ class MainWindow(QMainWindow):
         self.setAcceptDrops(True)
         self.main_layout = QVBoxLayout(self.central_widget)
         self.main_layout.setContentsMargins(0, 0, 0, 0)
+        # Aralık STİLE GÖRE 6px'e düşebiliyordu (PM_LayoutVerticalSpacing);
+        # üst üste binen çubuklar arasında istenmeyen boşluk bırakıyordu.
+        self.main_layout.setSpacing(0)
 
         self._setup_toolbar()
         self._setup_tabs()
@@ -538,18 +368,39 @@ class MainWindow(QMainWindow):
         if _app is not None:
             _app.installEventFilter(self)
         self._apply_settings_to_browser()
+        self._session_save_timer = QTimer(self)
+        self._session_save_timer.setSingleShot(True)
+        self._session_save_timer.setInterval(1000)
+        self._session_save_timer.timeout.connect(self._save_open_session)
         self._restore_session_or_new_tab()
         if self not in _live_windows:
             _live_windows.append(self)
         if self not in _active_windows:
             _active_windows.append(self)
+        self.tab_widget.tabBar().tabMoved.connect(
+            lambda *_: self._schedule_session_save())
+        self._schedule_session_save()
 
     def show_hover_preview(self, tab, title, pos, is_sidebar=False):
         if self._preview_popup is None:
             self._preview_popup = _TabPreviewPopup()
+        self._preview_popup.apply_palette(gem_styles_palette(self.settings.current["ui_theme"]))
         self._preview_popup.show_for(tab, title, pos, is_sidebar=is_sidebar)
 
     def hide_hover_preview(self):
+        """Sekme önizleme kartını kapatır ve bekleyen zamanlayıcıyı iptal eder.
+
+        Zamanlayıcının da durdurulması şart: kart yalnızca 450 ms'lik
+        hover gecikmesinden sonra açıldığı için, kart kapatıldıktan sonra
+        zamanlayıcı hâlâ beklemedeyse aynı önizleme kendiliğinden yeniden
+        açılıyordu."""
+        bar = getattr(getattr(self, "tab_widget", None), "tabBar", None)
+        if bar is not None:
+            timer = getattr(bar, "_hover_timer", None)
+            if timer is not None:
+                timer.stop()
+            if hasattr(bar, "_hover_index"):
+                bar._hover_index = -1
         if self._preview_popup is not None:
             self._preview_popup.hide()
 
@@ -559,7 +410,8 @@ class MainWindow(QMainWindow):
 
         QtWebEngine, Qt'nin uygulama geneli proxy'sini (QNetworkProxy::
         setApplicationProxy) sayfa trafiğine yansıtır; VPN açılıp kapandıkça
-        proxy burada güncellenir.
+        proxy burada, proxy_guard üzerinden güncellenir (doğrudan çağırmak
+        ilk isteği eski bağlantıyla kaçırır).
 
         İki mod:
           1) Kullanıcı Ayarlar'da kendi SOCKS5 proxy'sinin host/port'unu
@@ -568,12 +420,10 @@ class MainWindow(QMainWindow):
              tamamlanınca (`connected` sinyali) yerel SOCKS5 portu proxy
              olarak ayarlanır.
         """
-        enabled = self.settings.current.get("vpn_enabled", False)
-
-        if not enabled:
+        if not self.settings.current.get("vpn_enabled", False):
             if self.tor_vpn.is_active:
                 self.tor_vpn.disconnect()
-            QNetworkProxy.setApplicationProxy(QNetworkProxy(QNetworkProxy.ProxyType.NoProxy))
+            proxy_guard.use_direct(self._open_profiles())
             return
 
         host = (self.settings.current.get("vpn_host") or "").strip()
@@ -581,49 +431,127 @@ class MainWindow(QMainWindow):
         try:
             port = int(port)
         except (TypeError, ValueError):
+            log.debug("TypeError, ValueError — beklenen durum (sessizce yutuldu)", exc_info=True)
             port = 9050
 
         if host:
             # 1) Manuel/gelişmiş mod: kullanıcının kendi SOCKS5 adresi.
             if self.tor_vpn.is_active:
                 self.tor_vpn.disconnect()
-            proxy = QNetworkProxy()
-            proxy.setType(QNetworkProxy.ProxyType.Socks5Proxy)
-            proxy.setHostName(host)
-            proxy.setPort(port)
-            QNetworkProxy.setApplicationProxy(proxy)
+            proxy_guard.use_socks5(host, port, self._open_profiles())
+        elif self.tor_vpn.is_connected:
+            # 2) Otomatik mod, Tor zaten hazır (başka pencere bağlamış olabilir).
+            self._use_tor_proxy()
         else:
-            # 2) Otomatik mod: Tor ağı (sabit SOCKS portıyla).
+            # 3) Tor hazır olana dek trafik ENGELLENİR: proxy'siz bırakmak,
+            # kullanıcı VPN'i açık sanırken gerçek IP'sini sızdırırdı.
+            proxy_guard.block(self._open_profiles())
             self.tor_vpn.connect()
 
+    def _use_tor_proxy(self):
+        proxy_guard.use_socks5("127.0.0.1", self.tor_vpn.socks_port, self._open_profiles())
+
+    def _open_profiles(self) -> list:
+        """Proxy değişikliğinin uygulanacağı tüm profiller (gizliler dahil)."""
+        return [self.shared_profile] + [w.shared_profile for w in _live_windows]
+
+    def _on_proxy_settled(self):
+        if not proxy_guard.is_blocking:
+            self._retry_failed_tabs()
+
     def _on_vpn_status_changed(self, status: str, pct: int):
-        # Tor bootstrap tamamlandığında yerel SOCKS5 portunu uygulama geneli
-        # proxy olarak ayarla (QtWebEngine sayfa trafiğini de bundan geçirir).
+        # Sinyal ortak yöneticiden TÜM pencerelere gelir.
         if status == "connected" and self.tor_vpn.socks_port:
-            proxy = QNetworkProxy()
-            proxy.setType(QNetworkProxy.ProxyType.Socks5Proxy)
-            proxy.setHostName("127.0.0.1")
-            proxy.setPort(self.tor_vpn.socks_port)
-            QNetworkProxy.setApplicationProxy(proxy)
-        elif status in ("disconnected", "error"):
-            QNetworkProxy.setApplicationProxy(QNetworkProxy(QNetworkProxy.ProxyType.NoProxy))
+            self._use_tor_proxy()
+            if self._vpn_card is not None:
+                self._vpn_card.complete("dismissed")
+            # Tor beklenirken engellenen liste güncellemesini sürdür.
+            if _live_windows and _live_windows[0] is self:
+                self._load_and_maybe_update_blocklist()
+        elif status == "error":
+            # Bağlantı kurulamadı ya da koptu: doğrudan bağlantıya DÜŞME.
+            proxy_guard.block(self._open_profiles())
+        # "disconnected": proxy'ye burada dokunulmaz; kararı bağlantıyı
+        # bilerek kesen taraf (_apply_vpn / closeEvent) verir.
+
+    def _retry_failed_tabs(self):
+        for i in range(self.tab_widget.count()):
+            tab = self.tab_widget.widget(i)
+            if isinstance(tab, BrowserTab):
+                tab.retry_failed_load()
 
     def _on_vpn_error(self, message: str):
-        show_modern_info(self, message, lang=self.lang, warning=True)
-        # Kullanıcıyı yanıltmamak için ayarlardaki "etkin" durumunu geri al —
-        # aksi halde VPN "açık" görünüp aslında hiçbir koruma sağlamaz.
-        self.settings.current["vpn_enabled"] = False
-        self.settings.save()
+        # Hata tüm pencerelere yayınlanır; soruyu yalnız biri sorar.
+        if _live_windows and _live_windows[-1] is not self:
+            return
+        # Kurucu içinden de gelebilir: kart, pencere hazır olunca açılsın.
+        QTimer.singleShot(0, lambda: self._ask_vpn_failure(message))
+
+    def _ask_vpn_failure(self, message: str):
+        """VPN kurulamadı: trafik engelli kalır, ne yapılacağı sorulur.
+
+        VPN'i kendiliğinden kapatmak, kullanıcının haberi olmadan gerçek
+        IP'siyle gezinmesi demekti."""
+        if self not in _live_windows or self._vpn_card is not None:
+            return
+        tr = self.lang == "tr"
+
+        def decide(role):
+            self._vpn_card = None
+            if role == "primary":
+                self._apply_vpn()
+            elif role == "secondary":
+                self.settings.current["vpn_enabled"] = False
+                self.settings.save()
+                self._apply_settings_to_browser(reload_tabs=False)
+            # Kart kapatıldıysa trafik engelli kalır.
+
+        self._vpn_card = show_modern_action(
+            self,
+            "VPN bağlantısı kurulamadı" if tr else "VPN connection failed",
+            message + ("\n\nGerçek IP adresiniz açığa çıkmasın diye internet "
+                       "trafiği durduruldu. VPN'i daha sonra Ayarlar'dan da "
+                       "kapatabilirsiniz." if tr else
+                       "\n\nInternet traffic is stopped so your real IP address "
+                       "is not exposed. You can also turn the VPN off later in "
+                       "Settings."),
+            [("VPN'i kapat" if tr else "Turn VPN off", "secondary"),
+             ("Tekrar dene" if tr else "Try again", "primary")],
+            icon_glyph="⚠️", on_role=decide)
 
     def _collect_session_tab_urls(self) -> list:
         urls = []
         for i in range(self.tab_widget.count()):
             tab = self.tab_widget.widget(i)
             if not isinstance(tab, BrowserTab): continue
-            url_str = tab.saved_url.toString() if tab.is_suspended else tab.view.url().toString()
-            if url_str and not (_is_gem_internal_page(url_str)):
+            url_str = tab.session_url()
+            if url_str and url_str != "about:blank" and not url_str.startswith(SETUP_URL) and not _is_gem_internal_page(url_str):
                 urls.append(url_str)
         return urls
+
+    def _schedule_session_save(self):
+        """Açık sekmeleri kısa bir gecikmeyle diske yazar.
+
+        Oturum yalnız normal kapanışta yazılıyordu; çökme, elektrik
+        kesintisi ya da oturum kapatmada tüm sekmeler kayboluyordu."""
+        # Pencere henüz listede değilse kurucu çalışıyor (geri yükleme sorusu
+        # açık olabilir): eski oturumun üstüne YAZMA.
+        if self.is_incognito or self not in _live_windows:
+            return
+        if not self._session_save_timer.isActive():
+            self._session_save_timer.start()
+
+    def _save_open_session(self):
+        """Tüm normal pencerelerin sekmelerini kaydeder."""
+        global _last_saved_session
+        if self not in _live_windows:
+            return
+        urls = [url for win in _live_windows if not win.is_incognito
+                for url in win._collect_session_tab_urls()]
+        if urls == _last_saved_session:
+            return
+        _last_saved_session = urls
+        gem_session.save_session(urls) if urls else gem_session.clear_session()
 
     def _restore_session_or_new_tab(self):
         global _startup_session_checked
@@ -633,8 +561,13 @@ class MainWindow(QMainWindow):
             return
 
         _startup_session_checked = True
+        # Dosya burada SİLİNMEZ: soru açıkken ya da sekmeler yüklenirken
+        # çökülürse oturum yine kurtarılabilsin.
         tab_urls = gem_session.load_session()
-        gem_session.clear_session()
+
+        if not tab_urls and initial is None and self._setup_needed():
+            self.add_new_tab(QUrl(SETUP_URL))
+            return
 
         if not tab_urls:
             self.add_new_tab(initial) if initial is not None else self.add_new_tab()
@@ -648,7 +581,7 @@ class MainWindow(QMainWindow):
         else:
             msg = (f"Önceki oturumdan kalan {len(tab_urls)} açık sekme bulundu. Geri yüklensin mi?" if self.lang == "tr"
                    else f"Found {len(tab_urls)} tabs left open from your previous session. Restore them?")
-            should_restore = show_modern_confirm(self, msg, title="Sekmeleri Geri Yükle" if self.lang == "tr" else "Restore Tabs", lang=self.lang)
+            should_restore = show_modern_confirm(self, msg, title=_t("window.restore_tabs", self.lang), lang=self.lang)
 
         if should_restore:
             for index, url_str in enumerate(tab_urls):
@@ -656,7 +589,21 @@ class MainWindow(QMainWindow):
             if initial is not None:
                 self.add_new_tab(initial)
         else:
+            gem_session.clear_session()
             self.add_new_tab(initial) if initial is not None else self.add_new_tab()
+
+    def _new_tab_history_entries(self) -> list:
+        """Yeni sekme sayfasının yazarken öneri göstermesi için geçmiş.
+
+        Yalnızca URL + başlık gönderilir; sayfa filtrelemeyi kendi yapar.
+        Gizli modda kalıcı geçmiş zaten boş olduğundan liste de boş gelir."""
+        entries = []
+        for entry in list(self.persistent_history)[:200]:
+            url = str(entry.get("url") or "").strip()
+            if not url or url.startswith("gem:"):
+                continue
+            entries.append({"url": url, "title": str(entry.get("title") or "").strip()})
+        return entries
 
     def _new_tab_url(self) -> str:
         url = get_new_tab_url(
@@ -665,6 +612,7 @@ class MainWindow(QMainWindow):
             background_image=self.settings.current.get("new_tab_background") or None,
             search_engine=self.settings.current.get("search_engine", "brave"),
             custom_search_url=self.settings.current.get("custom_search_url", ""),
+            history_entries=self._new_tab_history_entries(),
         )
         # Dosyayı "kullanımda" olarak işaretle: new_tab.py'nin eski dosya
         # temizliği, başka pencerelerde AÇIK sekmelerin sayfasını silmemeli.
@@ -702,15 +650,16 @@ class MainWindow(QMainWindow):
                          os.path.expanduser("~/.local/share/icons/hicolor")],
                         stderr=subprocess.DEVNULL, timeout=10, check=False)
                 except subprocess.TimeoutExpired:
+                    log.exception("Exception — beklenmeyen hata (sessizce yutuldu)")
                     pass
                 except Exception:
+                    log.exception("Exception — beklenmeyen hata (sessizce yutuldu)")
                     pass
 
     def _apply_settings_to_browser(self, reload_tabs: bool = True):
         self.lang = self.settings.current["language"]
         accent = gem_theme.get_accent_color(self.settings.current)
-        base_style = LIGHT_STYLE if self.settings.current["ui_theme"] == "light" else DARK_STYLE
-        self.setStyleSheet(base_style.replace("ACCENT_PLACEHOLDER", accent).replace("ACCENT_TEXT_PLACEHOLDER", gem_theme.readable_text_color(accent)))
+        self.setStyleSheet(gem_build_style(self.settings.current["ui_theme"], accent))
 
         # Interceptor HER ZAMAN takılı: PDF → görüntüleyici yönlendirmesi
         # buradan geçer; reklam engelleme kapalıysa interceptor kendi
@@ -735,17 +684,42 @@ class MainWindow(QMainWindow):
         _interceptor_owner[_profile_key] = self
         self._owns_interceptor = True
         self.adblock_interceptor.set_enabled(self.settings.current["adblock_enabled"])
+        # Gizlilik başlıkları (Sec-GPC / DNT) reklam engellemeden BAĞIMSIZ
+        # bir bayraktır: ikisi aynı interceptor'da ama ayrı ayarlanır.
+        self.adblock_interceptor.set_privacy_headers(
+            bool(self.settings.current.get("privacy_headers", False)))
+        self._apply_adblock_exceptions()
+        self._apply_spellcheck()
+        # HTTPS-Only her sekmenin sayfa katmanına yazılır. Mevcut sayfalar
+        # ETKİLENMEZ (yeniden yüklenmez); ayar yalnız bundan sonraki
+        # gezinmeleri etkiler — kullanıcının form verisini kaybetmesin.
+        https_only = bool(self.settings.current.get("https_only", False))
+        nav_watch = self._nav_watch_enabled()
+        for _i in range(self.tab_widget.count()):
+            _tab = self.tab_widget.widget(_i)
+            if isinstance(_tab, BrowserTab) and getattr(_tab, "web_page", None) is not None:
+                _tab.web_page.https_only = https_only
+                _tab.web_page.nav_watch_enabled = nav_watch
         # Site uyumlu User-Agent: QtWebEngine tokenini temizle (WhatsApp
         # 'Google Chrome 100+' uyarısının çözümü).
         try:
             self.shared_profile.setHttpUserAgent(
                 _site_compatible_user_agent(self.shared_profile.httpUserAgent()))
         except Exception:
+            log.exception("Exception — beklenmeyen hata (sessizce yutuldu)")
             pass
 
         web_settings = self.shared_profile.settings()
-        web_settings.setAttribute(QWebEngineSettings.WebAttribute.JavascriptEnabled, self.settings.current["js_enabled"])
-        web_settings.setAttribute(QWebEngineSettings.WebAttribute.AutoLoadImages, self.settings.current["load_images"])
+        # bool() sarmalayıcıları savunma amaçlı: setAttribute ikinci
+        # argümanı Python bool'u değilse TypeError veriyor ve PyQt6 bunu
+        # qFatal'e çevirip SÜRECİ çökertiyor. Ayarlar normalde
+        # BrowserSettings.load() içindeki _sanitize tarafından bool'a
+        # zorlanıyor, ama burada yalnız bool() ile güvenceye almak daha
+        # açık ve yerel (aynı fonksiyondaki vpn_on da böyle yazılmış).
+        web_settings.setAttribute(QWebEngineSettings.WebAttribute.JavascriptEnabled,
+                                  bool(self.settings.current["js_enabled"]))
+        web_settings.setAttribute(QWebEngineSettings.WebAttribute.AutoLoadImages,
+                                  bool(self.settings.current["load_images"]))
         # GÜVENLİK: LocalContentCanAccessFileUrls/RemoteUrls BİR PROFIL
         # AYARI OLARAK BURADA AÇILMAZ.
         #
@@ -770,6 +744,11 @@ class MainWindow(QMainWindow):
         # (browser_tab.py'deki _handle_fullscreen_request işleyicisi bu
         # sinyali alıp view'i tam ekran yapar.)
         web_settings.setAttribute(QWebEngineSettings.WebAttribute.FullScreenSupportEnabled, True)
+        # GÜVENLİK: ekran yakalama profilde KAPALI kalmalı. Açıkken her site,
+        # getUserMedia'ya kaynak kimliği vererek HİÇBİR SORU ÇIKMADAN ekran
+        # akışı alabiliyor (ölçüldü). Yalnız kullanıcının onayladığı istek
+        # süresince, o sayfada açılır (bkz. BrowserTab, screen_share.py).
+        web_settings.setAttribute(QWebEngineSettings.WebAttribute.ScreenCaptureEnabled, False)
         # VPN/Tor açıkken WebRTC sızıntısına karşı çalışma anı anahtarı:
         # WebRTC yalnızca genel arayüzlerle sınırlanır (yerel IP adayları
         # engellenir). Tam koruma (--force-webrtc-ip-handling-policy=
@@ -780,12 +759,14 @@ class MainWindow(QMainWindow):
             web_settings.setAttribute(
                 QWebEngineSettings.WebAttribute.WebRTCPublicInterfacesOnly, vpn_on)
         except AttributeError:
+            log.debug("AttributeError — beklenen durum (sessizce yutuldu)", exc_info=True)
             pass  # eski Qt: öznitelik yok
         # PDF'ler indirme olarak değil, Chrome'daki gibi SEKME İÇİNDE
         # Qt'nin yerleşik görüntüleyicisiyle açılsın.
         try:
             web_settings.setAttribute(QWebEngineSettings.WebAttribute.PdfViewerEnabled, True)
         except AttributeError:
+            log.debug("AttributeError — beklenen durum (sessizce yutuldu)", exc_info=True)
             pass  # eski Qt sürümü (6.4 öncesi): öznitelik yok
 
         scripts = self.shared_profile.scripts()
@@ -828,40 +809,149 @@ class MainWindow(QMainWindow):
         self._update_suspend_timers()
         self._enforce_max_live_tabs()
 
-        self.url_bar.setPlaceholderText("Web'de arayın veya bir URL girin..." if self.lang == "tr" else "Search the web or enter URL...")
-        self.action_new_tab.setText("Yeni Sekme" if self.lang == "tr" else "New Tab")
-        self.action_reopen_tab.setText("Kapatılan Sekmeyi Aç" if self.lang == "tr" else "Reopen Closed Tab")
-        self.action_new_win.setText("Yeni Pencere" if self.lang == "tr" else "New Window")
-        self.action_incognito.setText("Yeni Gizli Pencere" if self.lang == "tr" else "New Incognito")
-        self.action_downloads.setText("İndirmeler" if self.lang == "tr" else "Downloads")
-        self.action_history.setText("Geçmiş" if self.lang == "tr" else "History")
-        self.action_pwd.setText("Şifre Yöneticisi" if self.lang == "tr" else "Password Manager")
-        self.action_update_blocklist.setText("İzleyici Listesini Güncelle" if self.lang == "tr" else "Update Tracker List")
-        self.action_zoom_in.setText("Yakınlaştır" if self.lang == "tr" else "Zoom In")
-        self.action_zoom_out.setText("Uzaklaştır" if self.lang == "tr" else "Zoom Out")
-        self.action_zoom_reset.setText("Yakınlaştırmayı Sıfırla" if self.lang == "tr" else "Reset Zoom")
-        if hasattr(self, "vertical_tabs_btn"):
-            self.vertical_tabs_btn.setToolTip("Dikey Sekme Çubuğu" if self.lang == "tr" else "Vertical Tab Bar")
-        self.action_set_default_browser.setText("Varsayılan Tarayıcı Yap" if self.lang == "tr" else "Set as Default Browser")
-        self.action_settings.setText("Ayarlar" if self.lang == "tr" else "Settings")
-        self.action_find.setText("Sayfada Ara" if self.lang == "tr" else "Find in Page")
-        self.action_open_file.setText("Dosya Aç" if self.lang == "tr" else "Open File")
-        self.action_fullscreen.setText("Tam Ekran (F11)" if self.lang == "tr" else "Full Screen (F11)")
-        self.action_clear_data.setText("Tarama Verilerini Temizle" if self.lang == "tr" else "Clear Browsing Data")
-        self.action_print.setText("Yazdır" if self.lang == "tr" else "Print")
-        self.action_save_pdf.setText("PDF Olarak Kaydet" if self.lang == "tr" else "Save as PDF")
-        self.action_save_page.setText("Sayfayı Kaydet" if self.lang == "tr" else "Save Page")
-        self.action_view_source.setText("Sayfa Kaynağını Görüntüle" if self.lang == "tr" else "View Page Source")
-        self.action_devtools.setText("Geliştirici Araçları (F12)" if self.lang == "tr" else "Developer Tools (F12)")
-        self.action_dup_tab.setText("Sekmeyi Çoğalt" if self.lang == "tr" else "Duplicate Tab")
-        self.action_mute_tab.setText("Sesi Kapat / Aç" if self.lang == "tr" else "Mute / Unmute Tab")
-        self.action_tab_search.setText("Sekme Ara" if self.lang == "tr" else "Search Tabs")
+        self._retranslate_chrome()
         # Arama motoru değişmiş olabilir: öneri uç noktasını güncelle.
         self._remote_suggester.set_engine(self.settings.current.get("search_engine", "brave"))
         self._update_url_extras()
         if self.settings.current.get("vault_session_unlock", False):
             self.vault_lock_timer.stop()
         self._apply_vpn()
+
+    def _retranslate_chrome(self):
+        """Pencere çerçevesindeki tüm metinler tek sözlükten (i18n.py)."""
+        L = self.lang
+        self.url_bar.setPlaceholderText(_t("url.placeholder", L))
+        for action, key in (
+            (self.action_new_tab, "menu.new_tab"), (self.action_reopen_tab, "menu.reopen_tab"),
+            (self.action_new_win, "menu.new_window"), (self.action_incognito, "menu.incognito"),
+            (self.action_downloads, "menu.downloads"), (self.action_history, "menu.history"),
+            (self.action_pwd, "menu.passwords"), (self.action_update_blocklist, "menu.update_blocklist"),
+            (self.action_zoom_in, "menu.zoom_in"), (self.action_zoom_out, "menu.zoom_out"),
+            (self.action_zoom_reset, "menu.zoom_reset"), (self.action_set_default_browser, "menu.default_browser"),
+            (self.action_settings, "menu.settings"), (self.action_find, "menu.find"),
+            (self.action_open_file, "menu.open_file"), (self.action_fullscreen, "menu.fullscreen"),
+            (self.action_bookmarks_bar, "menu.bookmarks_bar"), (self.action_bookmarks, "menu.bookmark_manager"),
+            (self.action_shortcuts, "menu.shortcuts"), (self.action_clear_data, "menu.clear_data"),
+            (self.action_print, "menu.print"), (self.action_save_pdf, "menu.save_pdf"),
+            (self.action_save_page, "menu.save_page"), (self.action_view_source, "menu.view_source"),
+            (self.action_devtools, "menu.devtools"), (self.action_dup_tab, "menu.dup_tab"),
+            (self.action_mute_tab, "menu.mute_tab"), (self.action_tab_search, "menu.tab_search"),
+            (self.action_compact, "menu.compact"), (self.action_site_adblock, "menu.site_adblock"),
+        ):
+            action.setText(_t(key, L))
+        self.bookmarks_menu.setTitle(_t("menu.bookmarks", L))
+        self.more_tools_menu.setTitle(_t("menu.more_tools", L))
+        self.extensions_menu.setTitle(_t("menu.extensions", L))
+        self._zoom_row.label.setText(_t("menu.zoom", L))
+        self._zoom_row.out_btn.setToolTip(_t("menu.zoom_out", L) + "  (Ctrl+-)")
+        self._zoom_row.in_btn.setToolTip(_t("menu.zoom_in", L) + "  (Ctrl++)")
+        self._zoom_row.pct_btn.setToolTip(_t("menu.zoom_reset", L) + "  (Ctrl+0)")
+        self._zoom_row.fs_btn.setToolTip(_t("menu.fullscreen", L) + "  (F11)")
+
+        # Araç çubuğu düğmeleri: ipucu + ekran okuyucu adı.
+        for btn, key, shortcut in (
+            (self.back_btn, "nav.back", "Alt+←"),
+            (self.forward_btn, "nav.forward", "Alt+→"),
+            (self.menu_btn, "nav.menu", ""),
+            (self.vertical_tabs_btn, "nav.vertical_tabs", ""),
+            (self.new_tab_btn, "nav.new_tab", ""),
+        ):
+            text = _t(key, L)
+            btn.setToolTip(f"{text}  ({shortcut})" if shortcut else text)
+            btn.setAccessibleName(text)
+        self._update_reload_button()
+        self.url_bar.setAccessibleName(_t("url.placeholder", L))
+
+    def _current_tab_loading(self) -> bool:
+        if not hasattr(self, "tab_widget"):
+            return False
+        tab = self.current_tab()
+        return bool(isinstance(tab, BrowserTab) and not tab.is_suspended
+                    and getattr(tab, "_gem_loading", False))
+
+    def _update_reload_button(self):
+        """Yüklenirken ↻ yerine ✕ (Durdur) gösterilir — tüm tarayıcılardaki
+        standart davranış. Önceden yavaş/asılı bir sayfayı araç çubuğundan
+        durdurmanın bir yolu yoktu."""
+        if not hasattr(self, "reload_btn"):
+            return
+        loading = self._current_tab_loading()
+        colors = self._theme_colors()
+        if loading:
+            self.reload_btn.setIcon(gem_icons.get_icon("stop", colors["icon"], colors["disabled"], size=17))
+            text, shortcut = _t("nav.stop", self.lang), ""
+        else:
+            self.reload_btn.setIcon(gem_icons.get_icon("reload", colors["icon"], colors["disabled"], size=17))
+            text, shortcut = _t("nav.reload", self.lang), "F5"
+        self.reload_btn.setToolTip(f"{text}  ({shortcut})" if shortcut else text)
+        self.reload_btn.setAccessibleName(text)
+
+    def _reload_or_stop(self):
+        tab = self.current_tab()
+        if self._current_tab_loading() and tab.view is not None:
+            tab.view.stop()
+            tab._gem_loading = False
+            self._update_reload_button()
+        else:
+            self._reload_page()
+
+    def _sync_zoom_row(self):
+        tab = self.current_tab()
+        pct = 100
+        if isinstance(tab, BrowserTab) and not tab.is_suspended and tab.view is not None:
+            try:
+                pct = tab.view.zoomFactor() * 100
+            except RuntimeError:
+                pct = 100
+        self._zoom_row.set_percent(pct)
+
+    def _toggle_compact_mode(self, checked: bool = None):
+        if checked is None:
+            checked = not bool(self.settings.current.get("compact_mode", False))
+        self.settings.current["compact_mode"] = bool(checked)
+        try:
+            self.settings.save()
+        except Exception:                    # noqa: BLE001
+            log.debug("compact_mode kaydedilemedi", exc_info=True)
+        self._apply_compact_mode()
+
+    def _reload_gem_pages(self):
+        """Açık gem:// sayfaları (ayarlar dâhil) yeni temayla yeniden çizilir;
+        renkler sayfanın CSS'ine gömülü olduğu için yenilemeden değişmez."""
+        for i in range(self.tab_widget.count()):
+            tab = self.tab_widget.widget(i)
+            if (isinstance(tab, BrowserTab) and not tab.is_suspended and tab.view is not None
+                    and tab.view.url().scheme() == "gem"
+                    # Kurulum kendini boyar; yenilense ilk adıma dönerdi.
+                    and tab.view.url().host() != "welcome"):
+                tab.view.reload()
+
+    def _apply_compact_mode(self):
+        """Kompakt görünüm: üst boşluk 6→2px, sekme satırı 34→30px,
+        gezinme satırı dolgusu küçülür."""
+        compact = bool(self.settings.current.get("compact_mode", False))
+        if hasattr(self, "top_drag_strip"):
+            self.top_drag_strip.setFixedHeight(2 if compact else 6)
+        if hasattr(self, "title_row"):
+            self.tab_bar_row.tab_height = 30 if compact else 34
+            self.title_row.setFixedHeight(self.tab_bar_row.tab_height)
+            self.tab_bar_row._relayout()
+        if hasattr(self, "nav_layout"):
+            self.nav_layout.setContentsMargins(6, 2 if compact else 5, 6, 2 if compact else 5)
+        if getattr(self, "action_compact", None) is not None and self.action_compact.isChecked() != compact:
+            self.action_compact.blockSignals(True)
+            self.action_compact.setChecked(compact)
+            self.action_compact.blockSignals(False)
+
+    def _nav_watch_enabled(self) -> bool:
+        """Ağ yokken hızlı hata (beyaz ekran kısaltma) açık mı?
+
+        VPN/Tor açıkken KAPALI: o durumda ad çözümlemesi proxy üzerinden
+        yapılır; yerel çözümleme başarısız olsa bile sayfa açılabilir ve
+        kullanıcı yanlış bir "ağ yok" sayfası görürdü."""
+        if self.is_incognito:
+            return False
+        return not bool(self.settings.current.get("vpn_enabled", False))
 
     def _load_and_maybe_update_blocklist(self):
         cached = filter_lists.load_cached_domains()
@@ -870,7 +960,7 @@ class MainWindow(QMainWindow):
 
     def _start_blocklist_update(self, silent: bool = True):
         if self._blocklist_thread is not None and self._blocklist_thread.isRunning():
-            if not silent: show_modern_info(self, "Liste zaten güncelleniyor..." if self.lang == "tr" else "Update already in progress...", lang=self.lang)
+            if not silent: show_modern_info(self, _t("window.update_already_in_progress", self.lang), lang=self.lang)
             return
         self._blocklist_thread = BlocklistUpdateThread(self)
         self._blocklist_thread.finished_ok.connect(lambda n: self._on_blocklist_updated(n, silent))
@@ -887,9 +977,9 @@ class MainWindow(QMainWindow):
 
     def _on_blocklist_update_failed(self, err: str, silent: bool):
         if err == "__IN_PROGRESS__":
-            if not silent: show_modern_info(self, "Liste zaten başka bir pencerede güncelleniyor, lütfen biraz bekleyin." if self.lang == "tr" else "The list is already being updated in another window.", lang=self.lang)
+            if not silent: show_modern_info(self, _t("window.the_list_is_already_being_updated_in_anoth", self.lang), lang=self.lang)
             return
-        if not silent: show_modern_info(self, ("Liste güncellenemedi: " if self.lang == "tr" else "Update failed: ") + err, lang=self.lang, warning=True)
+        if not silent: show_modern_info(self, (_t("window.update_failed", self.lang)) + err, lang=self.lang, warning=True)
 
     def _inject_cookie_banner_hider(self):
         # Bu metod her MainWindow kuruluşunda çağrılır; paylaşılan profile
@@ -906,10 +996,19 @@ class MainWindow(QMainWindow):
         self.shared_profile.scripts().insert(script)
 
     def _setup_toolbar(self):
-        self.toolbar = QToolBar("Navigation", self)
-        self.toolbar.setMovable(False)
-        self.toolbar.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
-        self.addToolBar(self.toolbar)
+        # Eski QToolBar kaldırıldı: QMainWindow'un dock alanı yerine
+        # merkezi düzende ikinci satır olarak kuruluyor, böylece sıra
+        # kesin olarak [başlık/sekme] → [gezinme] → [favoriler] →
+        # [içerik] olabiliyor. `self.toolbar` artık bir adaptör (bkz.
+        # _ToolbarShim); aşağıdaki addWidget çağrıları aynen çalışır.
+        self.nav_row = _LayoutRow("navRow", self.central_widget)
+        self.nav_layout = self.nav_row.hbox
+        self.toolbar = _ToolbarShim(self.nav_layout)
+        self.nav_layout.setContentsMargins(6, 5, 6, 5)
+        self.nav_layout.setSpacing(2)
+        # Satırı DİZİYE ekle: eskiden QMainWindow.addToolBar() bunu kendi
+        # dock alanına koyuyordu, artık merkezi düzen yönetiyor.
+        self.main_layout.addWidget(self.nav_row)
 
         self.back_btn = QToolButton(self)
         self.back_btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -924,49 +1023,33 @@ class MainWindow(QMainWindow):
         self.reload_btn = QToolButton(self)
         self.reload_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.reload_btn.setIconSize(QSize(17, 17))
-        self.reload_btn.clicked.connect(self._reload_page)
+        self.reload_btn.clicked.connect(self._reload_or_stop)
 
         self.nav_group = QWidget(self)
         self.nav_group.setObjectName("navGroup")
         nav_layout = QHBoxLayout(self.nav_group)
-        nav_layout.setContentsMargins(4, 2, 4, 2)
-        nav_layout.setSpacing(0)
+        nav_layout.setContentsMargins(0, 0, 0, 0)
+        nav_layout.setSpacing(2)
         for btn in (self.back_btn, self.forward_btn, self.reload_btn):
             btn.setAutoRaise(True)
             nav_layout.addWidget(btn)
         self.toolbar.addWidget(self.nav_group)
 
-        self.url_bar = QLineEdit(self)
+        self.url_bar = AddressBar(self)
+        self.url_bar.setObjectName("addressBar")
+        # Kalan TÜM genişliği kaplasın: iki uçtaki düğmeler (kenar çubuğu,
+        # üç nokta) sağa itilsin.
+        self.url_bar.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.url_bar.returnPressed.connect(self._load_url_from_bar)
 
-        # Adres çubuğu aksiyonları: BAŞTA güvenlik göstergesi (kilit),
-        # SONDA favori yıldızı. QLineEdit aksiyon ikonlarını alanın en
-        # ucuna YAPIŞIK çizer (pixmap'e padding gömmek, ikon ölçeklendiği
-        # için görünmez) — bu yüzden kenarlardan içeride tutan ŞEFFAF
-        # dolgu aksiyonları kullanılıyor.
-        self._pad_action_left = QAction(self)
-        self._pad_action_left.setIcon(_transparent_icon(8, 14))
-        self.url_bar.addAction(self._pad_action_left, QLineEdit.ActionPosition.LeadingPosition)
-
+        # Solda tek simge (kilit / uyarı / dosya / arama), sağda favori
+        # yıldızı. QLineEdit GİZLİ aksiyona da yer ayırdığı için sol uçta
+        # bilerek tek aksiyon var; kenar boşluğunu AddressBar verir.
         self.security_action = QAction(self)
         self.security_action.setVisible(False)
-        self.security_action.triggered.connect(self._show_security_info)
+        self.security_action.triggered.connect(self._on_address_icon)
         self.url_bar.addAction(self.security_action, QLineEdit.ActionPosition.LeadingPosition)
-
-        # Yeni sekme sayfasında güvenlik göstergesi (kilit) gizlenir ve
-        # adres çubuğunun solundaki alan BOŞ kalır. O alana arama ikonu
-        # konur; diğer sayfalarda görünmez, güvenlik göstergesi normal
-        # davranışını sürdürür.
-        self.new_tab_search_action = QAction(self)
-        self.new_tab_search_action.setVisible(False)
-        self.new_tab_search_action.triggered.connect(self._focus_url_bar)
-        self.url_bar.addAction(self.new_tab_search_action, QLineEdit.ActionPosition.LeadingPosition)
-
-        # NOT: TrailingPosition aksiyonları EKLEME SIRASININ TERSİ dizilir;
-        # yıldızın sağına dolgu düşmesi için dolgu aksiyonu ÖNCE eklenir.
-        self._pad_action_right = QAction(self)
-        self._pad_action_right.setIcon(_transparent_icon(8, 14))
-        self.url_bar.addAction(self._pad_action_right, QLineEdit.ActionPosition.TrailingPosition)
 
         self.star_action = QAction(self)
         self.star_action.setVisible(False)
@@ -983,8 +1066,15 @@ class MainWindow(QMainWindow):
         self.url_bar.installEventFilter(self)
         self.toolbar.addWidget(self.url_bar)
 
-        self.sleep_status_label = QLabel(self)
-        self.sleep_status_label.setStyleSheet("QLabel { padding: 4px 8px; font-size: 12px; color: #888888; background: transparent; }")
+        # QLabel yerine QToolButton: metnin yanında ay İKONU gösterilebilsin
+        # (eskiden "🌙 2/5" emojisiyle yazılıyordu). Tıklanınca sekme arama
+        # açılır; uyuyan sekmeler orada işaretli görünür.
+        self.sleep_status_label = QToolButton(self)
+        self.sleep_status_label.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.sleep_status_label.setAutoRaise(True)
+        self.sleep_status_label.setIconSize(QSize(14, 14))
+        self.sleep_status_label.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.sleep_status_label.clicked.connect(self._tab_search)
         self.sleep_status_label.hide()
         self.toolbar.addWidget(self.sleep_status_label)
 
@@ -997,7 +1087,6 @@ class MainWindow(QMainWindow):
 
         self.menu_btn = QToolButton(self)
         self.menu_btn.setIconSize(QSize(18, 18))
-        self.menu_btn.setStyleSheet("QToolButton { padding: 6px 10px; border: none; border-radius: 8px; background: transparent; } QToolButton::menu-indicator { image: none; } QToolButton:hover { background: rgba(128, 128, 128, 0.2); }")
 
         self.main_menu = QMenu(self)
         self.action_new_tab = QAction("", self)
@@ -1068,6 +1157,30 @@ class MainWindow(QMainWindow):
         self.action_fullscreen = QAction("", self)
         self.action_fullscreen.setShortcut(QKeySequence("F11"))
         self.action_fullscreen.triggered.connect(self._toggle_window_fullscreen)
+        # Pencereye de eklenir: yalnızca menüde bulunan bir eylemin
+        # kısayolu QAction::WindowShortcut bağlamında güvenilir çalışmıyor
+        # (bkz. eventFilter içindeki F11 notu).
+        self.addAction(self.action_fullscreen)
+
+# Ctrl+Shift+B: favoriler cubugunu ac/kapat (Chrome standardi).
+        # OnAYLI (checkable) cunku cubugun gorunur olup olmadigi bir
+        # durumdur; tercih gem_settings.json'a yazilir.
+        self.action_bookmarks_bar = QAction("", self)
+        self.action_bookmarks_bar.setCheckable(True)
+        self.action_bookmarks_bar.setShortcut(QKeySequence("Ctrl+Shift+B"))
+        self.action_bookmarks_bar.triggered.connect(self._toggle_bookmarks_bar)
+
+        # Ctrl+Shift+O: favoriler yöneticisi (Chrome/Firefox standardı).
+        self.action_bookmarks = QAction("", self)
+        self.action_bookmarks.setShortcut(QKeySequence("Ctrl+Shift+O"))
+        self.action_bookmarks.triggered.connect(self._open_bookmarks_manager)
+
+        # Ctrl+/ : klavye kısayolları yardımı. Kısayollar var ama kullanıcı
+        # bilmiyordu; liste sayfası bu bilgiyi tek yerde toplar.
+        self.action_shortcuts = QAction("", self)
+        self.action_shortcuts.setShortcuts([QKeySequence("Ctrl+/"),
+                                            QKeySequence("F1")])
+        self.action_shortcuts.triggered.connect(self._open_shortcuts)
 
         # --- Klavye kısayol paketi (Chrome/Firefox standartları) ---
         # NOT: Bu tuşlardan Chromium'un ShortcutOverride ile rezerve
@@ -1139,6 +1252,17 @@ class MainWindow(QMainWindow):
         self.action_alt_forward.setShortcut(QKeySequence("Alt+Right"))
         self.action_alt_forward.triggered.connect(self._navigate_forward)
 
+        # Kompakt görünüm: başlık üstü boşluk, satır yükseklikleri ve
+        # adres çubuğu dolgusu küçülür; içerik alanına yer kazandırır.
+        self.action_compact = QAction("", self)
+        self.action_compact.setCheckable(True)
+        self.action_compact.setChecked(bool(self.settings.current.get("compact_mode", False)))
+        self.action_compact.triggered.connect(self._toggle_compact_mode)
+
+        self.action_site_adblock = QAction("", self)
+        self.action_site_adblock.setCheckable(True)
+        self.action_site_adblock.triggered.connect(lambda: self._toggle_site_adblock())
+
         self._tab_number_actions = []
         for n in range(1, 10):
             act = QAction(self)
@@ -1146,33 +1270,75 @@ class MainWindow(QMainWindow):
             act.triggered.connect(lambda checked=False, num=n: self._goto_tab_number(num))
             self._tab_number_actions.append(act)
 
+        # Her eylemin KENDİ ikonu var (eskiden "window" 4, "download" 3,
+        # "shield"/"star" 2'şer eylemde tekrar ediyordu).
         self._menu_action_icons = {
-            self.action_new_tab: "plus", self.action_reopen_tab: "undo", self.action_new_win: "window",
+            self.action_new_tab: "plus", self.action_reopen_tab: "undo", self.action_new_win: "new-window",
             self.action_incognito: "incognito", self.action_downloads: "download", self.action_history: "history",
-            self.action_pwd: "lock", self.action_update_blocklist: "shield", self.action_set_default_browser: "star",
+            self.action_pwd: "lock", self.action_update_blocklist: "shield",
+            self.action_set_default_browser: "check-circle",
             self.action_settings: "settings", self.action_zoom_in: "zoom-in", self.action_zoom_out: "zoom-out",
-            self.action_zoom_reset: "zoom-reset", self.action_fullscreen: "window",
-            self.action_clear_data: "shield", self.action_print: "printer",
-            self.action_save_pdf: "download", self.action_save_page: "download",
-            self.action_view_source: "globe", self.action_devtools: "pip",
-            self.action_dup_tab: "window", self.action_mute_tab: "volume-off",
-            self.action_tab_search: "search",
+            self.action_zoom_reset: "zoom-reset", self.action_fullscreen: "fullscreen",
+            self.action_clear_data: "eraser", self.action_print: "printer",
+            self.action_save_pdf: "pdf", self.action_save_page: "save",
+            self.action_view_source: "code", self.action_devtools: "terminal",
+            self.action_dup_tab: "copy", self.action_mute_tab: "volume-off",
+            self.action_tab_search: "tabs", self.action_bookmarks_bar: "bookmark-bar",
+            self.action_bookmarks: "folder", self.action_shortcuts: "keyboard",
+            self.action_find: "find", self.action_compact: "sidebar",
+            self.action_site_adblock: "eye",
         }
 
-        self.main_menu.addActions([self.action_new_tab, self.action_reopen_tab, self.action_new_win, self.action_incognito])
+        # Menüden çıkan (zoom satırına taşınan) eylemlerin kısayolları
+        # pencereye bağlı kalsın.
+        for act in (self.action_zoom_in, self.action_zoom_out, self.action_zoom_reset):
+            self.addAction(act)
+
+        # --- Ana menü: 30 düz satır yerine gruplanmış ~16 satır ---------
+        # Düşük ekranlarda (≈768px) QMenu iki sütuna bölünüyordu.
+        self.main_menu.addActions([self.action_new_tab, self.action_reopen_tab,
+                                   self.action_new_win, self.action_incognito])
         self.main_menu.addSeparator()
-        self.main_menu.addActions([self.action_downloads, self.action_history, self.action_pwd, self.action_update_blocklist])
-        self.main_menu.addAction(self.action_clear_data)
+
+        # Yakınlaştırma: tek satır  −  100%  +  │ ⛶
+        self._zoom_row = MenuZoomRow(
+            on_out=lambda: (self._zoom_out(), self._sync_zoom_row()),
+            on_in=lambda: (self._zoom_in(), self._sync_zoom_row()),
+            on_reset=lambda: (self._zoom_reset(), self._sync_zoom_row()),
+            on_fullscreen=lambda: (self.main_menu.close(), self._toggle_window_fullscreen()),
+            parent=self.main_menu)
+        self._zoom_row_action = QWidgetAction(self.main_menu)
+        self._zoom_row_action.setDefaultWidget(self._zoom_row)
+        self.main_menu.addAction(self._zoom_row_action)
+        self.main_menu.aboutToShow.connect(self._sync_zoom_row)
         self.main_menu.addSeparator()
-        self.main_menu.addActions([self.action_print, self.action_save_pdf, self.action_save_page,
-                                   self.action_view_source, self.action_devtools])
+
+        self.main_menu.addActions([self.action_downloads, self.action_history])
+        self.bookmarks_menu = QMenu(self.main_menu)
+        self.bookmarks_menu.addActions([self.action_bookmarks, self.action_bookmarks_bar])
+        self.main_menu.addMenu(self.bookmarks_menu)
+        self.main_menu.addAction(self.action_pwd)
+        self.extensions_menu = QMenu(self.main_menu)
+        self.main_menu.addMenu(self.extensions_menu)
+        self.main_menu.aboutToShow.connect(self._sync_feature_menu)
         self.main_menu.addSeparator()
-        self.main_menu.addActions([self.action_dup_tab, self.action_mute_tab, self.action_tab_search])
+
+        self.main_menu.addActions([self.action_find, self.action_print])
+        self.more_tools_menu = QMenu(self.main_menu)
+        self.more_tools_menu.addActions([self.action_save_page, self.action_save_pdf])
+        self.more_tools_menu.addSeparator()
+        self.more_tools_menu.addActions([self.action_tab_search, self.action_dup_tab, self.action_mute_tab])
+        self.more_tools_menu.addSeparator()
+        self.more_tools_menu.addActions([self.action_clear_data, self.action_site_adblock,
+                                         self.action_update_blocklist])
+        self.more_tools_menu.addSeparator()
+        self.more_tools_menu.addActions([self.action_view_source, self.action_devtools])
+        self.main_menu.addMenu(self.more_tools_menu)
         self.main_menu.addSeparator()
-        self.main_menu.addActions([self.action_zoom_in, self.action_zoom_out, self.action_zoom_reset])
-        self.main_menu.addAction(self.action_fullscreen)
+
+        self.main_menu.addActions([self.action_settings, self.action_shortcuts])
         self.main_menu.addSeparator()
-        self.main_menu.addActions([self.action_set_default_browser, self.action_settings])
+        self.main_menu.addActions([self.action_compact, self.action_set_default_browser])
 
         self.menu_btn.setMenu(self.main_menu)
         self.menu_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
@@ -1184,7 +1350,9 @@ class MainWindow(QMainWindow):
 
     def _theme_colors(self) -> dict:
         accent = gem_theme.get_accent_color(self.settings.current)
-        return {"accent": accent, "disabled": "#c2c2c2" if self.settings.current["ui_theme"] == "light" else "#4a4a4a"}
+        pal = gem_styles_palette(self.settings.current["ui_theme"])
+        return {"accent": accent, "icon": pal["icon"], "icon_muted": pal["icon_muted"],
+                "disabled": pal["icon_disabled"]}
 
     def _refresh_toolbar_icons(self):
         colors = self._theme_colors()
@@ -1207,54 +1375,50 @@ class MainWindow(QMainWindow):
         elif not getattr(self, "_desktop_icon_written", False):
             self._desktop_icon_written = True
             QTimer.singleShot(2000, lambda: self._update_desktop_icon(accent, refresh_cache=False))
-        self.back_btn.setIcon(gem_icons.get_icon("back", accent, disabled, size=18))
-        self.forward_btn.setIcon(gem_icons.get_icon("forward", accent, disabled, size=18))
-        self.reload_btn.setIcon(gem_icons.get_icon("reload", accent, disabled, size=17))
-        self.menu_btn.setIcon(gem_icons.get_icon("dots", accent, size=18))
+        # Araç çubuğu ve menü ikonları NÖTR: vurgu rengi yalnız durum anlatır
+        # (odak, seçim, favori), süs olarak kullanılmaz.
+        pal = gem_styles_palette(self.settings.current["ui_theme"])
+        icon, muted = pal["icon"], pal["icon_muted"]
+        self.back_btn.setIcon(gem_icons.get_icon("back", icon, disabled, size=18))
+        self.forward_btn.setIcon(gem_icons.get_icon("forward", icon, disabled, size=18))
+        self._update_reload_button()
+        self.menu_btn.setIcon(gem_icons.get_icon("dots", icon, size=18))
         if hasattr(self, "vertical_tabs_btn"):
-            self.vertical_tabs_btn.setIcon(gem_icons.get_icon("sidebar", accent, size=18))
+            self.vertical_tabs_btn.setIcon(gem_icons.get_icon("sidebar", icon, size=18))
 
         for action, icon_name in self._menu_action_icons.items():
-            action.setIcon(gem_icons.get_icon(icon_name, accent, size=16))
+            action.setIcon(gem_icons.get_icon(icon_name, muted, size=16))
+        self.bookmarks_menu.setIcon(gem_icons.get_icon("star-outline", muted, size=16))
+        self.extensions_menu.setIcon(gem_icons.get_icon("puzzle", muted, size=16))
+        self.more_tools_menu.setIcon(gem_icons.get_icon("more-tools", muted, size=16))
+        self._zoom_row.apply_style(pal, accent)
+        self._zoom_row.out_btn.setIcon(gem_icons.get_icon("minus", icon, size=16))
+        self._zoom_row.in_btn.setIcon(gem_icons.get_icon("plus", icon, size=16))
+        self._zoom_row.fs_btn.setIcon(gem_icons.get_icon("fullscreen", icon, size=16))
 
-        is_light = self.settings.current["ui_theme"] == "light"
-        bg_color = "#f5f5f5" if is_light else "#1a1a1a"
-        hover_bg = "#e0e0e0" if is_light else "#2a2a2a"
-
-        if hasattr(self, "new_tab_btn"):
-            self.new_tab_btn.setStyleSheet(
-                f"QToolButton {{ background-color: {bg_color}; "
-                "padding: 0px; margin: 0px; border: none; border-radius: 8px; } "
-                f"QToolButton:hover {{ background-color: {hover_bg}; }}"
-            )
-            self.new_tab_btn.setPlusColor(accent)
-
-        if hasattr(self, "_sidebar_new_tab_btn"):
-            self._sidebar_new_tab_btn.setStyleSheet(
-                f"QToolButton {{ background-color: {bg_color}; "
-                "padding: 0px; margin: 0px; border: none; border-radius: 8px; } "
-                f"QToolButton:hover {{ background-color: {hover_bg}; }}"
-            )
-            self._sidebar_new_tab_btn.setPlusColor(accent)
-
-        # Alt dock ikonlarını vurgu rengiyle (accent) güncelle
-        if hasattr(self, "sidebar_dl_btn"):
-            dock_btn_style = "QToolButton { border: none; background: transparent; border-radius: 6px; } QToolButton:hover { background: rgba(128,128,128,0.2); }"
+        for name in ("new_tab_btn", "_sidebar_new_tab_btn"):
+            if hasattr(self, name):
+                getattr(self, name).setPlusColor(icon)
         if hasattr(self, "sidebar_pin_btn"):
             self._update_sidebar_pin_button()
-
-            self.sidebar_dl_btn.setIcon(gem_icons.get_icon("download", accent, size=18))
-            self.sidebar_dl_btn.setStyleSheet(dock_btn_style)
-
-            self.sidebar_hist_btn.setIcon(gem_icons.get_icon("history", accent, size=18))
-            self.sidebar_hist_btn.setStyleSheet(dock_btn_style)
-
-            self.sidebar_set_btn.setIcon(gem_icons.get_icon("settings", accent, size=18))
-            self.sidebar_set_btn.setStyleSheet(dock_btn_style)
+            self.sidebar_dl_btn.setIcon(gem_icons.get_icon("download", muted, size=16))
+            self.sidebar_hist_btn.setIcon(gem_icons.get_icon("history", muted, size=16))
+            self.sidebar_set_btn.setIcon(gem_icons.get_icon("settings", muted, size=16))
 
         tab_bar = self.tab_widget.tabBar() if hasattr(self, "tab_widget") else None
         if tab_bar is not None and hasattr(tab_bar, "set_accent_color"):
             tab_bar.set_accent_color(accent)
+
+        # Pencere düğmeleri artık yerleşik (WM'ye ait) ve vurgu rengi
+        # boyanamaz; o yüzden burada yalnız sekme çubuğu güncellenir.
+
+        # Favoriler çubuğu açıksa menüdeki onay kutusu ayarlı olmalı.
+        if getattr(self, "action_bookmarks_bar", None) is not None:
+            wanted = bool(self.settings.current.get("bookmarks_bar"))
+            if self.action_bookmarks_bar.isChecked() != wanted:
+                self.action_bookmarks_bar.blockSignals(True)
+                self.action_bookmarks_bar.setChecked(wanted)
+                self.action_bookmarks_bar.blockSignals(False)
 
         app_icon = self._app_icon()
         self.setWindowIcon(app_icon)
@@ -1265,16 +1429,26 @@ class MainWindow(QMainWindow):
                     url_str = tab.saved_url.toString() if tab.is_suspended else (tab.view.url().toString() if tab.view is not None else "")
                     if _is_gem_internal_page(url_str):
                         self.tab_widget.setTabIcon(i, app_icon)
+                    elif url_str.startswith("gem://"):
+                        self._apply_internal_page_chrome(tab)
 
-        group_bg = "rgba(0, 0, 0, 0.035)" if is_light else "rgba(255, 255, 255, 0.04)"
-        group_hover = "rgba(0, 0, 0, 0.05)" if is_light else "rgba(255, 255, 255, 0.06)"
-        self.nav_group.setStyleSheet(
-            f"QWidget#navGroup {{ background-color: {group_bg}; border-radius: 16px; margin: 0px 4px; }} "
-            "QWidget#navGroup QToolButton { background: transparent; border: none; border-radius: 12px; padding: 5px; } "
-            f"QWidget#navGroup QToolButton:hover {{ background-color: {group_hover}; }} "
-            "QWidget#navGroup QToolButton:disabled { background: transparent; }"
-        )
+        # Koyu zeminde siyah simgeler beyazlatılıyor; tema değişince yenile.
+        theme = self.settings.current["ui_theme"]
+        if getattr(self, "_bookmarks_bar_theme", theme) != theme:
+            self._refresh_bookmarks_bar()
+        self._bookmarks_bar_theme = theme
+
         self._update_nav_buttons()
+        self._style_vertical_sidebar()
+
+    def _suggestable_bookmarks(self) -> list:
+        """Adres çubuğu önerileri için TÜM favoriler (klasörler dâhil).
+
+        Yalnız kök seviye listelenirse, klasöre taşınmış bir favori adres
+        çubuğunda hiç aranamaz — kullanıcı onu "favorilerimde yok" sanar.
+        """
+        return [{"name": b.get("name") or b.get("url"), "url": b.get("url") or ""}
+                for b in gem_bookmarks.all_bookmarks()]
 
     def _update_nav_buttons(self):
         tab_widget = getattr(self, "tab_widget", None)
@@ -1295,7 +1469,8 @@ class MainWindow(QMainWindow):
             self._hide_suggestions()
             self._remote_suggester.cancel()
             return
-        local = gather_local_suggestions(text, load_bookmarks(), self.session_history)
+        local = gather_local_suggestions(text, self._suggestable_bookmarks(),
+                                         self.session_history)
         self._current_local_entries = [{"kind": e["kind"], "title": e["title"], "subtitle": e["subtitle"], "value": e["url"]} for e in local]
         self._render_suggestions(text, remote_items=[])
         if self.settings.current.get("search_suggestions", True): self._remote_suggester.request(text)
@@ -1308,8 +1483,8 @@ class MainWindow(QMainWindow):
     def _render_suggestions(self, text: str, remote_items: list):
         entries = []
         seen_values = set()
-        engine_label = search_engine_label(
-            self.settings.current.get("search_engine", "brave"), self.lang)
+        engine = self.settings.current.get("search_engine", "brave")
+        engine_label = search_engine_label(engine, self.lang)
         entries.append({"kind": "search", "title": f'“{text}” için ara' if self.lang == "tr" else f'Search for “{text}”', "subtitle": engine_label, "value": text, "primary": True})
         seen_values.add(text.lower())
         for e in self._current_local_entries:
@@ -1318,7 +1493,7 @@ class MainWindow(QMainWindow):
                 seen_values.add(e["value"].lower())
         for s in remote_items:
             if s.lower() not in seen_values:
-                entries.append({"kind": "search", "value": s, "title": s, "subtitle": "Arama önerisi" if self.lang == "tr" else "Search suggestion"})
+                entries.append({"kind": "search", "value": s, "title": s, "subtitle": _t("window.search_suggestion", self.lang)})
                 seen_values.add(s.lower())
         self._show_suggestions(entries, query=text)
 
@@ -1337,12 +1512,8 @@ class MainWindow(QMainWindow):
             self._suggestion_popup.item_chosen.connect(self._on_suggestion_chosen)
             self._suggestion_popup_key = popup_key
 
-            hl_bg = "rgba(255, 255, 255, 0.15)" if theme == "dark" else "rgba(0, 0, 0, 0.1)"
-            self._suggestion_popup.setStyleSheet(f"""
-                QListWidget::item:selected {{ background-color: {hl_bg}; border-radius: 6px; font-weight: bold; }}
-                *[selected="true"] {{ background-color: {hl_bg}; border-radius: 6px; font-weight: bold; }}
-            """)
-
+        # Genişlik ÖNCE: metinler ona göre kısaltılıyor.
+        self._suggestion_popup.setFixedWidth(self.url_bar.width())
         self._suggestion_popup.set_entries(entries, query=query)
         self._suggestion_popup.position_below(self.url_bar)
         self._suggestion_popup.show()
@@ -1439,6 +1610,7 @@ class MainWindow(QMainWindow):
                             tab_fs.web_page.runJavaScript(
                                 "if(document.fullscreenElement){document.exitFullscreen();}")
                         except RuntimeError:
+                            log.debug("RuntimeError — beklenen durum (sessizce yutuldu)", exc_info=True)
                             pass
                     tab_fs._exit_view_fullscreen()
                     return True
@@ -1449,6 +1621,18 @@ class MainWindow(QMainWindow):
             elif key == Qt.Key.Key_F12:
                 if window_active or fs_window_active:
                     self._toggle_devtools()
+                    return True
+            elif key == Qt.Key.Key_F11:
+                # NEDEN burada? `action_fullscreen` yalnızca ana menüde
+                # bulunuyor; pencereye addAction() ile EKLENMEDİĞİ için
+                # QAction kısayolu güvenilir değil. Ölçüldü: ilk F11 tam
+                # ekrana geçiyordu, ikinci F11 hiçbir şey yapmıyordu —
+                # çünkü tam ekrana girince üst satırlar gizleniyor ve
+                # odak web görünümüne düşüyor, tuş oraya gidiyordu.
+                # Bu filtre, teslimatın EN ERKEN noktasında olduğu için
+                # odak nereye düşerse düşsün yakalar.
+                if window_active or fs_window_active:
+                    self._toggle_window_fullscreen()
                     return True
             elif ctrl and key == Qt.Key.Key_P:
                 if window_active:
@@ -1551,6 +1735,7 @@ class MainWindow(QMainWindow):
             try:
                 cur = t.view.url()
             except RuntimeError:
+                log.debug("RuntimeError — beklenen durum (sessizce yutuldu)", exc_info=True)
                 continue
             if cur.scheme().lower() == target.scheme().lower() \
                     and (cur.host() or "").lower() == host:
@@ -1573,6 +1758,44 @@ class MainWindow(QMainWindow):
     def _open_settings(self):
         return self._find_or_create_internal_tab("gem://settings")
 
+    def _open_bookmarks_manager(self):
+        """Ctrl+Shift+O: favoriler yöneticisi (gem://bookmarks).
+
+        Chrome/Firefox standardı aynı tuşu kullanır. Sayfa YOKSA açılır;
+        varsa o sekmeye odaklanılır. Seçili klasör pencerede saklanır ki
+        sayfa kapatılıp yeniden açıldığında kullanıcı aynı yere dönsün
+        (bkz. internal_pages.bookmarks_payload).
+        """
+        if not hasattr(self, "_bookmarks_page_folder"):
+            self._bookmarks_page_folder = ""
+        return self._find_or_create_internal_tab("gem://bookmarks")
+
+    def _open_shortcuts(self):
+        """Ctrl+/ : klavye kısayolları yardım sayfası."""
+        return self._find_or_create_internal_tab("gem://shortcuts")
+
+    def _open_settings_at(self, anchor: str):
+        """gem://settings'i aç ve sayfa hazır olunca verilen bölüme kaydır.
+
+        Yeni sekmedeki "Vurgu rengini değiştir" bağlantısı buraya bağlanır.
+        Sekme YENİ açıldığında sayfa henüz yüklenmemiş olabileceği için
+        odaklama `loadFinished` sonrasına bırakılır; hazır bir sekme bulunursa
+        doğrudan uygulanır."""
+        tab = self._open_settings()
+        if not isinstance(tab, BrowserTab) or getattr(tab, "view", None) is None:
+            return tab
+        script = "try{location.hash='%s';}catch(e){}" % anchor
+        try:
+            if tab.view.url().toString().startswith("gem://"):
+                tab.view.page().runJavaScript(script)
+            else:
+                tab.view.loadFinished.connect(
+                    lambda ok: tab.view.page().runJavaScript(script) if ok else None)
+        except RuntimeError:
+            log.debug("RuntimeError — beklenen durum (sessizce yutuldu)", exc_info=True)
+            pass
+        return tab
+
     def _open_clear_data(self):
         # Chrome'da olduğu gibi gem://settings sayfası İÇİNDE bir bölüm;
         # ayrı sekme/pencere açılmıyor.
@@ -1585,13 +1808,16 @@ class MainWindow(QMainWindow):
     def _set_as_default_browser(self):
         try: gem_default_browser.set_as_default_browser()
         except gem_default_browser.DefaultBrowserError as exc:
+            log.exception("Exception — beklenmeyen hata (sessizce yutuldu)")
             show_modern_info(self, str(exc), lang=self.lang, warning=True)
             return
-        show_modern_info(self, "GEM Browser varsayılan tarayıcı olarak ayarlandı." if self.lang == "tr" else "GEM Browser is now set as the default browser.", lang=self.lang)
+        show_modern_info(self, _t("window.gem_browser_is_now_set_as_the_default_brow", self.lang), lang=self.lang)
 
     def _setup_tabs(self):
-        self.tab_widget = QTabWidget(self)
-        self.tab_widget.setTabBar(ProgressTabBar(self.tab_widget, self.tab_widget))
+        # QTabWidget YERİNE TabStack: sekme şeridi ile içerik ayrı
+        # widget'larda durur, böylece şerit pencerenin en üst satırına
+        # taşınabiliyor (bkz. tab_widgets.TabStack gerekçesi).
+        self.tab_widget = TabStack(self)
         self._tab_left_align_style = _LeftAlignedTabStyle()
         self.tab_widget.tabBar().setStyle(self._tab_left_align_style)
         self.tab_widget.setTabsClosable(True)
@@ -1605,6 +1831,7 @@ class MainWindow(QMainWindow):
         self.tab_widget.tabBar().new_tab_btn = self.new_tab_btn
         self.new_tab_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.new_tab_btn.setFixedSize(28, 28)
+        self.new_tab_btn.setObjectName("chromeBtn")
 
         self.new_tab_btn.clicked.connect(lambda: self.add_new_tab())
         self.tab_widget.tabBar()._update_btn_pos()
@@ -1620,11 +1847,9 @@ class MainWindow(QMainWindow):
         self.vertical_sidebar = _CollapsibleSidebar(self.tabs_container)
 
         self._sidebar_content = QWidget()
-        # Sidebarın AÇIK genişliğiyle AYNI olmalı (tab_widgets.py
-        # _CollapsibleSidebar._expanded_width = 166). İçerik daha geniş
-        # olursa viewport'a sığmaz, yatay kaydırma çubuğu kapalı olduğu
-        # için kırpılır; daha dar olursa gereksiz yere küçülür.
-        self._sidebar_content.setMinimumWidth(166)
+        # Panel dar (simge) hâlinde başlar; açılınca içeriğin genişliğini
+        # _CollapsibleSidebar._sync_rail_mode günceller.
+        self._sidebar_content.setMinimumWidth(self.vertical_sidebar.width())
         self._sidebar_layout = QVBoxLayout(self._sidebar_content)
         self._sidebar_layout.setContentsMargins(6, 8, 6, 8)
         self._sidebar_layout.setSpacing(2)
@@ -1632,18 +1857,22 @@ class MainWindow(QMainWindow):
         self._sidebar_new_tab_btn = _PlusToolButton(self._sidebar_content)
         self._sidebar_new_tab_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._sidebar_new_tab_btn.setFixedSize(28, 28)
+        self._sidebar_new_tab_btn.setObjectName("chromeBtn")
         self._sidebar_new_tab_btn.clicked.connect(lambda: self.add_new_tab())
 
         # Sidebarı sabitleme butonu (+ ikonunun bulunduğu üst sıranın sağında)
         self.sidebar_pin_btn = QToolButton(self._sidebar_content)
         self.sidebar_pin_btn.setFixedSize(28, 28)
+        self.sidebar_pin_btn.setObjectName("chromeBtn")
         self.sidebar_pin_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.sidebar_pin_btn.setToolTip("Sidebarı Sabitle" if self.lang == "tr" else "Pin Sidebar")
+        self.sidebar_pin_btn.setToolTip(_t("sidebar.pin", self.lang))
         self.sidebar_pin_btn.clicked.connect(self._toggle_sidebar_pin)
-        self._sidebar_pinned = False
+        # Sabitleme tercihi artık kalıcı (eskiden her açılışta sıfırlanıyordu).
+        self._sidebar_pinned = bool(self.settings.current.get("sidebar_pinned", False))
 
         btn_layout = QHBoxLayout()
-        btn_layout.setContentsMargins(12, 0, 8, 0)
+        # Sol 3px: 28px'lik düğmenin merkezi sekme simgeleriyle aynı eksende.
+        btn_layout.setContentsMargins(3, 0, 3, 4)
         btn_layout.addWidget(self._sidebar_new_tab_btn)
         btn_layout.addStretch()
         btn_layout.addWidget(self.sidebar_pin_btn)
@@ -1653,25 +1882,33 @@ class MainWindow(QMainWindow):
 
         # Alt İkonlar İçin Responsive Dock Widget
         self._sidebar_dock = QWidget(self._sidebar_content)
+        self._sidebar_dock.setObjectName("sidebarDock")
+        self._sidebar_dock.setStyleSheet("QWidget#sidebarDock { background: transparent; }")
         dock_layout = QHBoxLayout(self._sidebar_dock)
-        dock_layout.setContentsMargins(12, 10, 12, 10)
-        dock_layout.setSpacing(12)
+        dock_layout.setContentsMargins(3, 6, 3, 0)
+        dock_layout.setSpacing(4)
 
         self.sidebar_dl_btn = QToolButton(self._sidebar_dock)
         self.sidebar_dl_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.sidebar_dl_btn.setFixedSize(28, 28)
+        self.sidebar_dl_btn.setObjectName("chromeBtn")
         self.sidebar_dl_btn.clicked.connect(self._open_downloads_dialog)
 
         self.sidebar_hist_btn = QToolButton(self._sidebar_dock)
         self.sidebar_hist_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.sidebar_hist_btn.setFixedSize(28, 28)
+        self.sidebar_hist_btn.setObjectName("chromeBtn")
         self.sidebar_hist_btn.clicked.connect(self._open_history)
 
         self.sidebar_set_btn = QToolButton(self._sidebar_dock)
         self.sidebar_set_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.sidebar_set_btn.setFixedSize(28, 28)
+        self.sidebar_set_btn.setObjectName("chromeBtn")
         self.sidebar_set_btn.clicked.connect(self._open_settings)
 
+        for btn in (self.sidebar_pin_btn, self.sidebar_dl_btn,
+                    self.sidebar_hist_btn, self.sidebar_set_btn):
+            btn.setIconSize(QSize(16, 16))
         dock_layout.addWidget(self.sidebar_dl_btn)
         dock_layout.addWidget(self.sidebar_hist_btn)
         dock_layout.addWidget(self.sidebar_set_btn)
@@ -1680,34 +1917,449 @@ class MainWindow(QMainWindow):
         self._sidebar_layout.addWidget(self._sidebar_dock)
 
         self.vertical_sidebar.setWidget(self._sidebar_content)
+        self._sidebar_dock_layout = dock_layout
+        self.vertical_sidebar.set_expanded_width(
+            int(self.settings.current.get("sidebar_width") or _CollapsibleSidebar.DEFAULT_WIDTH))
+        self.vertical_sidebar.width_committed.connect(self._save_sidebar_width)
+        self.vertical_sidebar.rail_mode_changed.connect(self._on_sidebar_rail_mode)
+        self._on_sidebar_rail_mode(self.vertical_sidebar.width() < 100)
         self.vertical_sidebar.hide()
 
         container_layout.addWidget(self.vertical_sidebar)
         container_layout.addWidget(self.tab_widget, 1)
-        self.main_layout.addWidget(self.tabs_container)
+
+        # İçerik alanı: kendi satırında, en altta.
+        self.content_row = _LayoutRow("contentRow", self.central_widget)
+        # Web içeriği pencere kenarına kadar uzanır (eskiden 4px boşluk
+        # sayfanın etrafında ince bir çerçeve gibi görünüyordu).
+        self.content_row.hbox.setContentsMargins(0, 0, 0, 0)
+        self.content_row.hbox.addWidget(self.tabs_container)
+        self.main_layout.addWidget(self.content_row)
+
+        # Sıra: [başlık/sekme] [gezinme] [favoriler] [içerik]
+        # (gezinme satırı _setup_toolbar'da eklenmişti; başlık en üste,
+        #  favoriler araya yerleştirilir.)
+        self._setup_title_row()
+        self._setup_bookmarks_bar()
+        self.main_layout.setStretch(self.main_layout.indexOf(self.content_row), 1)
 
         self._apply_tab_layout_mode()
 
+    # ------------------------------------------------------------------
+    # 1) BAŞLIK SATIRI — sekme çubuğu + pencere düğmeleri
+    # ------------------------------------------------------------------
+    def _setup_title_row(self):
+        """Sekme çubuğunu pencerenin en üst satırına taşır.
+
+        Sekme çubuğu QTabWidget'in parçasıyken hem sekme şeridi hem de
+        içerik yığını aynı widget'ta duruyordu. Sekme şeridi, yerleşime
+        yeniden eklenerek AYRI bir satıra taşınır; QTabWidget yalnız
+        içeriği tutmaya devam eder. `self.tab_widget.*` çağrılarının
+        tamamı çalışmaya devam eder (count/indexOf/currentWidget/…).
+
+        Pencere artık ÇERÇEVESİZ DEĞİLDİR: FramelessWindowHint
+        ayarlanmaz, dolayısıyla işletim sisteminin yerleşik başlık çubuğu
+        (başlık metni + küçült/büyüt/kapat düğmeleri) ekranda durur ve
+        boyutlandırma da tamamen pencere yöneticisine aittir.
+
+        Yine de sekme şeridinin boş alanından pencere sürüklenebilir
+        (Chrome/Firefox davranışı): `_TitleDragFilter` şeridi, `top_drag_strip`
+        ise şeridin ÜSTÜNDEKİ 16px boşluğu sürükleme alanına çevirir. İkisi
+        de `startSystemMove()` çağırır; hiçbiri pencere boyutuna ya da
+        düğmelere dokunmaz."""
+        self.title_row = _TitleRow(self.central_widget)
+        hl = self.title_row.hbox
+        # 8px sol boşluk: ilk sekme pencere kenarına yapışmasın.
+        hl.setContentsMargins(8, 0, 8, 0)
+        hl.setSpacing(0)
+
+        self.tab_bar_row = self.tab_widget.tabBar()
+        self.tab_bar_row.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        self.title_row.set_tab_bar(self.tab_bar_row)
+        hl.addWidget(self.tab_bar_row, 1)
+
+        self.title_row.setFixedHeight(self.tab_bar_row.tab_height)
+        self.main_layout.insertWidget(0, self.title_row)
+
+        # Sekme şeridinin üstünde 16px boşluk: şerit pencere üst kenarına
+        # yapışmasın (hem görsel nefes payı, hem de sürükleme alanı).
+        self.top_drag_strip = _DragStrip(self, height=10, parent=self.central_widget)
+        self.main_layout.insertWidget(0, self.top_drag_strip)
+
+        # "+" düğmesinden sonraki boş alan pencereyi sürükler / çift tık
+        # büyütür.
+        self._title_drag_filter = _TitleDragFilter(self)
+        self.tab_bar_row.installEventFilter(self._title_drag_filter)
+        self._apply_compact_mode()
+
+    def _toggle_maximize(self):
+        """Büyüt / eski haline getir (sekme şeridi ve üst şeritten çift
+        tık). Tam ekrandan çıkarken de normal pencereye döner."""
+        if self.isFullScreen():
+            self.showNormal()
+        elif self.isMaximized():
+            self.showNormal()
+        else:
+            self.showMaximized()
+
+    def changeEvent(self, event):
+        """Tam ekrana girildiğinde/çıkıldığında üst satırları gizler.
+
+        Pencere düğmeleri ve kenar şeritleri artık yerleşik olduğundan
+        durum değişiminde yapılacak tek iş kalan şudur: video tam ekranına
+        girildiğinde (F11 dışı yol) üst satırlar gizlenmeli."""
+        super().changeEvent(event)
+        try:
+            if event.type() == QEvent.Type.WindowStateChange:
+                self._sync_chrome_visibility()
+        except RuntimeError:
+            log.debug("RuntimeError — beklenen durum (sessizce yutuldu)", exc_info=True)
+            pass
+
+    # ------------------------------------------------------------------
+    # 3) FAVORİLER ÇUBUĞU — varsayılan gizli
+    # ------------------------------------------------------------------
+    def _setup_bookmarks_bar(self):
+        self.bookmarks_row = _LayoutRow("bookmarksRow", self.central_widget)
+
+        inner = QWidget(self.bookmarks_row)
+        self._bookmarks_inner = inner
+        self._bookmarks_layout = QHBoxLayout(inner)
+        self._bookmarks_layout.setContentsMargins(8, 3, 8, 3)
+        self._bookmarks_layout.setSpacing(2)
+
+        self._bookmarks_scroll = QScrollArea(self.bookmarks_row)
+        self._bookmarks_scroll.setWidget(inner)
+        self._bookmarks_scroll.setWidgetResizable(True)
+        self._bookmarks_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._bookmarks_scroll.setFixedHeight(34)
+        # Tek satır: yatay kaydırma gerekiyorsa o, dikey asla.
+        self._bookmarks_scroll.setVerticalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._bookmarks_scroll.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.bookmarks_row.hbox.setContentsMargins(0, 0, 0, 0)
+        self.bookmarks_row.hbox.addWidget(self._bookmarks_scroll, 1)
+
+        # Gezinme satırından sonra, içerikten önce.
+        self.main_layout.insertWidget(self.main_layout.indexOf(self.nav_row) + 1,
+                                      self.bookmarks_row)
+        self._refresh_bookmarks_bar()
+        self.bookmarks_row.setVisible(bool(self.settings.current.get("bookmarks_bar")))
+
+    def _refresh_bookmarks_bar(self):
+        """Favoriler çubuğunu ağaçtan yeniden kurar.
+
+        Kök seviyedeki KLASÖRLER de bir düğme olarak görünür; düğmenin menüsü
+        klasörün içeriğini gösterir (iç içe klasörlerde alt menü). Favori
+        düğmeleri eskisi gibi tıklanınca açılır.
+        """
+        layout = getattr(self, "_bookmarks_layout", None)
+        if layout is None:
+            return
+        while layout.count():
+            item = layout.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.deleteLater()
+        for node in gem_bookmarks.load():
+            if gem_bookmarks.is_folder(node):
+                btn = QToolButton(self._bookmarks_inner)
+                btn.setObjectName("bookmarkBarBtn")
+                btn.setCursor(Qt.CursorShape.PointingHandCursor)
+                btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+                btn.setIconSize(QSize(14, 14))
+                btn.setText(node.get("name") or "?")
+                btn.setToolTip(node.get("name") or "")
+                btn.setProperty("bmUrl", "")
+                btn.setIcon(gem_icons.get_icon("folder", self._theme_colors()["icon_muted"],
+                                               size=14))
+                btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+                btn.setMenu(self._bookmark_folder_menu(node))
+                layout.addWidget(btn)
+                continue
+            url = (node.get("url") or "").strip()
+            if not url:
+                continue
+            btn = QToolButton(self._bookmarks_inner)
+            btn.setObjectName("bookmarkBarBtn")
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+            btn.setIconSize(QSize(14, 14))
+            btn.setText(node.get("name") or url)
+            btn.setToolTip(url)
+            btn.setProperty("bmUrl", url)
+            btn.clicked.connect(lambda _=False, u=url: self._open_bookmark_url(u))
+            icon = self._bookmark_icon(url, node.get("name") or url)
+            if not icon.isNull():
+                btn.setIcon(icon)
+            layout.addWidget(btn)
+        layout.addStretch(1)
+
+    def _bookmark_folder_menu(self, folder_node) -> QMenu:
+        """Bir klasör düğmesinin açılır menüsü (iç içe klasörler alt menü).
+
+        NOT: menüdeki faviconlar o anki önbellekten gelir. Arka planda yeni
+        inilen simgeler menüye YANSIMAZ (`_on_bookmark_icon_ready` yalnız çubuk
+        düğmelerini günceller; menüyü yeniden kurmak, kullanıcı menü açıkken
+        onu kapatırdı) — bir sonraki çubuk yenilenmesinde doğru simgeler
+        görünür.
+        """
+        menu = QMenu(self._bookmarks_inner)
+
+        def fill(target_menu, nodes):
+            for node in nodes:
+                if gem_bookmarks.is_folder(node):
+                    sub = target_menu.addMenu(
+                        gem_icons.get_icon("folder", self._theme_colors()["icon_muted"], size=14),
+                        node.get("name") or "?")
+                    fill(sub, node.get("children") or [])
+                elif node.get("url"):
+                    url = node["url"]
+                    act = target_menu.addAction(
+                        self._bookmark_icon(url, node.get("name") or url),
+                        node.get("name") or url)
+                    act.triggered.connect(
+                        lambda _checked=False, u=url: self._open_bookmark_url(u))
+        fill(menu, folder_node.get("children") or [])
+        return menu
+
+    def _bookmark_icon(self, url: str, name: str) -> QIcon:
+        """Önbellekteki favicon; yoksa harf rozeti.
+
+        Simge yeni sekme sayfasıyla AYNI kaynaktan (DuckDuckGo) gelir;
+        bkz. favicons.duckduckgo_icon_url. Önbellekte yoksa arka planda
+        indirilir (bkz. _ensure_favicon_loader) ve hazır olunca düğme
+        yerinde güncellenir."""
+        icon = QIcon()
+        try:
+            from gem_browser import favicons as gem_favicons
+            icon = gem_favicons.cached_icon(url, size=14)
+            if not icon.isNull() and self.settings.current["ui_theme"] != "light":
+                icon = gem_favicons.legible_on_dark(icon)
+        except Exception:
+            log.exception("Exception — beklenmeyen hata (sessizce yutuldu)")
+            icon = QIcon()
+        if icon.isNull():
+            self._ensure_favicon_loader(url)
+            try:
+                icon = gem_favicons.fallback_icon(name, size=14)
+            except Exception:
+                log.exception("Exception — beklenmeyen hata (sessizce yutuldu)")
+                icon = QIcon()
+        return icon
+
+    def _ensure_favicon_loader(self, url: str):
+        """Favori çubuğu için arka plan favicon indiricisini başlat.
+
+        ÖNCEKİ DURUM: FaviconLoader sınıfı var ama HİÇBİR YERDE oluşturulmuyordu
+        — yani çubuk hiçbir zaman gerçek favicon indirmiyor, hep harf
+        rozetini (ya da önbellekte oluşmuşsa onu) gösteriyordu.
+        """
+        try:
+            loader = getattr(self, "_favicon_loader", None)
+            if loader is None:
+                from gem_browser.favicons import FaviconLoader
+                loader = FaviconLoader(self)
+                loader.icon_ready.connect(self._on_bookmark_icon_ready)
+                self._favicon_loader = loader
+            loader.request(url)
+        except (RuntimeError, ImportError):
+            log.exception("ImportError, RuntimeError — beklenmeyen hata (sessizce yutuldu)")
+            pass
+        except Exception:
+            log.exception("Exception — beklenmeyen hata (sessizce yutuldu)")
+            pass
+
+    def _on_bookmark_icon_ready(self, url: str):
+        """Arka planda inen favicon hazır olunca ilgili düğmeyi günceller.
+
+        Slot, bir QThread sinyalinden geldiği için PENCERE KAPANMIŞ OLABİLİR;
+        PyQt6 slot içindeki yakalanmayan istisnayı qFatal'a çevirip süreci
+        ANIDEN SİLDİRİYOR. Bu yüzden her adım korumalı."""
+        try:
+            from gem_browser import favicons as gem_favicons
+            if gem_favicons.cached_icon(url, size=14).isNull():
+                return
+            icon = self._bookmark_icon(url, "")
+            bar = getattr(self, "_bookmarks_layout", None)
+            if bar is None:
+                return
+            for i in range(bar.count()):
+                btn = bar.itemAt(i).widget()
+                if btn is None or btn.property("bmUrl") != url:
+                    continue
+                btn.setIcon(icon)
+                btn.setProperty("bmIconLoaded", True)
+        except RuntimeError:
+            log.debug("RuntimeError — beklenen durum (sessizce yutuldu)", exc_info=True)
+            pass          # pencere/slot sahibi yok edilmiş
+        except Exception:
+            log.exception("Exception — beklenmeyen hata (sessizce yutuldu)")
+            pass
+
+    def _open_bookmark_url(self, url: str):
+        """Favoriler çubuğundaki bir butonu açar.
+
+        Ctrl (veya Cmd) basılıysa YENİ sekmede, normalde mevcut sekmede.
+        Gezinme, uygulamanın geri kalanıyla aynı yolu izler: uyutulmuş
+        sekme uyandırılır, canlı sekme sınırı uygulanır, sekme değiştirilir.
+        (Önceden var olmayan bir `self.navigate()` çağrılıyordu; PyQt6 slot
+        içinde yakalanmayan istisnayı qFatal'a çevirip SÜRECİ ANIDEN
+        SİLDİRİYORDU — bu yüzden aşağıdaki koruma da var.)
+        """
+        try:
+            from gem_browser.browser_tab import _WEB_SCHEMES
+            q = QUrl(url)
+            if (q.scheme() or "").lower() not in _WEB_SCHEMES:
+                return
+            if QApplication.keyboardModifiers() & Qt.KeyboardModifier.ControlModifier:
+                self.add_new_tab(q)
+                return
+            tab = self.current_tab()
+            if tab is None:
+                self.add_new_tab(q)
+                return
+            if tab.is_suspended:
+                tab.restore()
+            self._enforce_max_live_tabs()
+            tab.view.setUrl(q)
+        except Exception as exc:   # noqa: BLE001
+            # Slot içinde istisna kaçarsa PyQt6 qFatal çağırıp süreci
+            # SİLDİRİR (ölçüldü: SIGABRT). Kullanıcıya bilgi verip akışı
+            # kesintiye uğramak yerine sürdürüyoruz.
+            log.exception("Exception — beklenmeyen hata (sessizce yutuldu)")
+            try:
+                show_modern_info(
+                    self,
+                    ("Favori açılamadı: %s" % exc if self.lang == "tr"
+                     else "Could not open bookmark: %s" % exc),
+                    lang=self.lang, warning=True)
+            except Exception:    # noqa: BLE001
+                log.exception("Exception — beklenmeyen hata (sessizce yutuldu)")
+                pass
+
+    def _toggle_bookmarks_bar(self, checked: bool = None):
+        """Favoriler çubuğunu açar/kapatır; tercihi diske yazar."""
+        if checked is None:
+            current = not self.bookmarks_row.isVisible()
+        else:
+            current = bool(checked)
+        # Tam ekranda üç çubuk da gizli olmalı; tercih yine de saklanır.
+        if self.isFullScreen():
+            self.bookmarks_row.setVisible(False)
+        else:
+            self.bookmarks_row.setVisible(current)
+        self.settings.current["bookmarks_bar"] = bool(current)
+        try:
+            action = getattr(self, "action_bookmarks_bar", None)
+            if action is not None and action.isChecked() != bool(current):
+                action.blockSignals(True)
+                action.setChecked(bool(current))
+                action.blockSignals(False)
+            self.settings.save()
+        except (RuntimeError, OSError):
+            log.exception("OSError, RuntimeError — beklenmeyen hata (sessizce yutuldu)")
+            pass
+        self._sync_chrome_visibility()
+
+    def _sync_chrome_visibility(self):
+        """Tam ekranda üst satırları gizler; dikey sekme modunda sekme
+        şeridine ait satırları da gizler. Kurulum ekranı öndeyken hepsi gizlidir."""
+        stage = getattr(self, "_setup_stage", False)
+        full = self.isFullScreen() or stage
+        for row in ("top_drag_strip", "title_row", "nav_row", "bookmarks_row"):
+            w = getattr(self, row, None)
+            if w is None:
+                continue
+            if full:
+                w.hide()
+            elif row == "bookmarks_row":
+                w.setVisible(bool(self.settings.current.get("bookmarks_bar")))
+            elif row in ("top_drag_strip", "title_row"):
+                # Dikey sekme modunda sekme şeridi kenar çubuğuna taşınır;
+                # bu iki satır o zaman içi boş kalır. Boş bir 38px şerit ya
+                # da havada duran 16px bant göstermek yerine ikisi de
+                # gizlenir (sürükleme artık WM başlık çubuğundan yapılır).
+                w.setVisible(not self._vertical_mode)
+            else:
+                w.show()
+        if self._vertical_mode and hasattr(self, "vertical_sidebar"):
+            self.vertical_sidebar.setVisible(not stage)
+
     def _apply_tab_layout_mode(self):
         if self._vertical_mode:
+            # Kenar çubuğu pencerenin en soluna dayanmalı; content_row'un
+            # varsayılan 4px sol boşluğu yüzünden fare x=0..3 aralığındayken
+            # hover alanının dışında kalıyor ve çubuk açılmıyordu.
+            self.content_row.hbox.setContentsMargins(0, 0, 0, 0)
             self.tab_widget.tabBar().hide()
+            # Kapalıyken 46px'lik ikon rayı görünür (favicon'lar); fareyle
+            # üzerine gelince açılır, sabitleme düğmesiyle açık kalır.
             self.vertical_sidebar.show()
+            self.vertical_sidebar.set_pinned(self._sidebar_pinned)
+            self.vertical_sidebar.set_open(self._sidebar_pinned, animate=False)
+            self._update_sidebar_pin_button()
             self._rebuild_vertical_sidebar()
         else:
+            self.content_row.hbox.setContentsMargins(0, 0, 0, 0)
             self.tab_widget.tabBar().show()
             self.vertical_sidebar.hide()
+            # Yatay moda dönünce hover-peek durumuna sıfırla.
+            self.vertical_sidebar.set_open(False, animate=False)
+
+        # Başlık satırı ve üst boşluk artık YALNIZCA sekme şubunu çevreleyen
+        # dekor. Yatay modda ikisi de görünür (şerit aralarında boşluk
+        # bırakır); dikey modda sekme şeridi kenar çubuğuna taşındığı için
+        # ikisi de boş kalır ve gizlenir. Karar tek yerde —
+        # _sync_chrome_visibility() — verilir; aynı zamanda tam ekranı da
+        # o yöntem ele alır.
+        self.title_row.hbox.activate()
+        self._sync_chrome_visibility()
+        self._style_vertical_sidebar()
         if hasattr(self, "vertical_tabs_btn"):
-            active_bg = "rgba(128, 128, 128, 0.28)" if self._vertical_mode else "transparent"
-            self.vertical_tabs_btn.setStyleSheet(
-                "QToolButton { padding: 6px 10px; border: none; border-radius: 8px; "
-                f"background: {active_bg}; }} "
-                "QToolButton:hover { background: rgba(128, 128, 128, 0.2); }"
-            )
+            self.vertical_tabs_btn.setProperty("active", "true" if self._vertical_mode else "false")
+            self.vertical_tabs_btn.style().unpolish(self.vertical_tabs_btn)
+            self.vertical_tabs_btn.style().polish(self.vertical_tabs_btn)
+
+    def _style_vertical_sidebar(self) -> dict:
+        pal = gem_styles_palette(self.settings.current["ui_theme"])
+        # Kenar çubuğu sekme şeridiyle aynı zeminde ve içerikten ince bir
+        # çizgiyle ayrılır (açık temada beyaz-beyaz birleşiyordu).
+        if hasattr(self, "vertical_sidebar"):
+            self.vertical_sidebar.setStyleSheet(
+                f"QScrollArea {{ background: {pal['chrome_bg']}; border: none; }}"
+                f"QScrollArea > QWidget > QWidget {{ background: {pal['chrome_bg']}; }}")
+        return pal
 
     def _toggle_sidebar_pin(self):
         self._sidebar_pinned = not self._sidebar_pinned
         self.vertical_sidebar.set_pinned(self._sidebar_pinned)
         self._update_sidebar_pin_button()
+        self.settings.current["sidebar_pinned"] = self._sidebar_pinned
+        self.settings.save()
+
+    def _save_sidebar_width(self, width: int):
+        self.settings.current["sidebar_width"] = int(width)
+        self.settings.save()
+
+    def _on_sidebar_rail_mode(self, rail: bool):
+        """İkon rayında (dar) alt düğmeler alt alta dizilir, sabitleme
+        düğmesi gizlenir; böylece 46px'te de hepsi görünür kalır."""
+        from PyQt6.QtWidgets import QBoxLayout
+        lay = getattr(self, "_sidebar_dock_layout", None)
+        if lay is not None:
+            lay.setDirection(QBoxLayout.Direction.TopToBottom if rail
+                             else QBoxLayout.Direction.LeftToRight)
+        if hasattr(self, "sidebar_pin_btn"):
+            self.sidebar_pin_btn.setVisible(not rail)
+        self._sidebar_rail = rail
+        for row in list(getattr(self, "_sidebar_rows", {}).values()):
+            try:
+                row.set_rail(rail)
+            except RuntimeError:
+                pass
 
     def _update_sidebar_pin_button(self):
         if not hasattr(self, "sidebar_pin_btn"):
@@ -1715,13 +2367,11 @@ class MainWindow(QMainWindow):
         accent = gem_theme.get_accent_color(self.settings.current)
         if self._sidebar_pinned:
             self.sidebar_pin_btn.setIcon(gem_icons.get_icon("pin", accent, size=16))
-            self.sidebar_pin_btn.setToolTip(
-                "Sidebarı Sabitini Kaldır" if self.lang == "tr" else "Unpin Sidebar")
+            self.sidebar_pin_btn.setToolTip(_t("sidebar.unpin", self.lang))
         else:
-            muted = "#777777" if self.settings.current["ui_theme"] == "light" else "#888888"
+            muted = gem_styles_palette(self.settings.current["ui_theme"])["icon_muted"]
             self.sidebar_pin_btn.setIcon(gem_icons.get_icon("pin", muted, size=16))
-            self.sidebar_pin_btn.setToolTip(
-                "Sidebarı Sabitle" if self.lang == "tr" else "Pin Sidebar")
+            self.sidebar_pin_btn.setToolTip(_t("sidebar.pin", self.lang))
 
     def _toggle_vertical_tabs(self):
         self._vertical_mode = not self._vertical_mode
@@ -1755,7 +2405,7 @@ class MainWindow(QMainWindow):
             if not isinstance(tab, BrowserTab):
                 continue
             pinned = bool(tab.property("pinned"))
-            title = getattr(tab, "_gem_full_title", None) or self.tab_widget.tabText(i) or ("Yeni Sekme" if self.lang == "tr" else "New Tab")
+            title = getattr(tab, "_gem_full_title", None) or self.tab_widget.tabText(i) or (_t("window.new_tab", self.lang))
             row = _SidebarTabRow(
                 tab=tab, title=title, icon=self.tab_widget.tabIcon(i),
                 pinned=pinned, selected=(tab is current), is_light=is_light, lang=self.lang,
@@ -1763,6 +2413,7 @@ class MainWindow(QMainWindow):
             )
             # Yeniden kurulum yükleme ortasında olsa bile çizgi kaybolmasın
             row.set_progress(progress_map.get(tab))
+            row.set_rail(getattr(self, "_sidebar_rail", False))
             row.activated.connect(lambda t=tab: self._activate_tab_from_sidebar(t))
             row.close_requested.connect(lambda t=tab: self.close_tab(self.tab_widget.indexOf(t)))
             row.pin_toggle_requested.connect(lambda t=tab: self._toggle_pin_tab(t))
@@ -1847,13 +2498,15 @@ class MainWindow(QMainWindow):
                 self._reset_vault_lock_timer()
                 return True
             except WrongMasterPassword:
+                log.exception("WrongMasterPassword — beklenmeyen hata (sessizce yutuldu)")
                 attempts -= 1
                 mode = "unlock"
-                show_modern_info(self, "Yanlış ana parola." if self.lang == "tr" else "Wrong master password.", lang=self.lang, warning=True)
+                show_modern_info(self, _t("window.wrong_master_password", self.lang), lang=self.lang, warning=True)
             except CorruptVault as exc:
                 # Bozuk/eksik meta (ya da meta yokken kasa verisi var).
                 # Parolayı tekrar sormak çözüm değil, yakalanmayan istisna
                 # da uygulamayı çökertiyordu.
+                log.exception("CorruptVault — beklenmeyen hata (sessizce yutuldu)")
                 msg = ("Şifre kasası açılamadı (meta dosyası bozuk veya eksik). "
                        "Detay: " if self.lang == "tr" else
                        "The vault cannot be opened (metadata file is corrupt or "
@@ -1873,14 +2526,15 @@ class MainWindow(QMainWindow):
             try:
                 self.vault.close()
             except Exception:
+                log.exception("Exception — beklenmeyen hata (sessizce yutuldu)")
                 pass
             self.vault = None
 
     def _open_password_manager(self):
-        # Kasa kilidi açık değilse ÖNCE native MasterPasswordDialog açılır.
+        # Kasa kilidi açık değilse ÖNCE uygulama içi modal MasterPasswordDialog açılır.
         # Parola girişinin web katmanına taşınması güvenlik açığıdır (XSS /
         # ekran kaydı); bu yüzden sayfa yalnızca "kilitli" durumunu gösterir
-        # ve kilidi açma isteğini bu native yolla karşılar.
+        # ve kilidi açma isteğini bu modal yolla karşılar.
         if self.is_incognito:
             return None
         tab = self._find_or_create_internal_tab("gem://passwords")
@@ -1905,12 +2559,16 @@ class MainWindow(QMainWindow):
             lang=self.lang,
             new_page_callback=self._create_page_for_new_window
         )
+        # HTTPS-Only: yeni sekmenin sayfa katmanına anında uygulanır
+        # (ayar sonradan değişirse _apply_settings_to_browser yapar).
+        if getattr(tab, "web_page", None) is not None:
+            tab.web_page.https_only = bool(
+                self.settings.current.get("https_only", False))
+            tab.web_page.nav_watch_enabled = self._nav_watch_enabled()
 
-        bg_col = QColor("#f5f5f5" if self.settings.current["ui_theme"] == "light" else "#1a1a1a")
-        if getattr(tab, "view", None) and tab.view.page():
-            tab.view.page().setBackgroundColor(bg_col)
+        self._apply_page_background(tab, url or QUrl(self._new_tab_url()))
 
-        index = self.tab_widget.addTab(tab, "Yeni Sekme" if self.lang == "tr" else "New Tab")
+        index = self.tab_widget.addTab(tab, _t("window.new_tab", self.lang))
         bar = self.tab_widget.tabBar()
         if isinstance(bar, ProgressTabBar): bar.animate_tab_in(tab)
 
@@ -1924,9 +2582,12 @@ class MainWindow(QMainWindow):
 
         tab.title_changed.connect(lambda title, t=tab: self._update_tab_title(t, title))
         tab.url_changed.connect(lambda u, t=tab: self._update_tab_url(t, u))
+        tab.url_changed.connect(lambda _u: self._schedule_session_save())
         tab.gem_action_triggered.connect(lambda u, t=tab: self._handle_gem_action(t, u))
         tab.pdf_open_requested.connect(lambda u, t=tab: self._open_pdf_flow(t, u))
         tab.audio_state_changed.connect(lambda m, a, t=tab: self._update_tab_audio(t, m, a))
+        # HTTPS-Only geri dönüşü: kullanıcı şifresiz bağlantıya düşürüldü.
+        tab.https_fallback.connect(lambda url, t=tab: self._warn_https_fallback(t, url))
         tab.password_submit_captured.connect(lambda u, user, pwd, t=tab: self._handle_password_capture(t, u, user, pwd))
         tab.zoom_changed.connect(lambda f, t=tab: self._save_site_zoom(t, f))
         tab.url_changed.connect(lambda u, t=tab: self._apply_site_zoom(t, u))
@@ -1943,6 +2604,9 @@ class MainWindow(QMainWindow):
         tab.load_progress.connect(lambda val, t=tab: self._update_tab_progress(t, val))
         tab.url_changed.connect(lambda u, t=tab: self._update_nav_buttons() if t == self.current_tab() else None)
         tab.load_finished.connect(lambda ok, t=tab: self._update_nav_buttons() if t == self.current_tab() else None)
+        # Adres, sertifika kararından ÖNCE değişir; kilit/uyarı simgesi yükleme
+        # bitince yeniden hesaplanmalı.
+        tab.load_finished.connect(lambda ok, t=tab: self._update_url_extras() if t == self.current_tab() else None)
 
         self.tab_widget.setTabIcon(index, self._app_icon())
         self.tab_widget.tabBar().setTabButton(index, QTabBar.ButtonPosition.RightSide, self._make_close_button(tab))
@@ -1966,36 +2630,89 @@ class MainWindow(QMainWindow):
         self._enforce_max_live_tabs()
         return tab
 
-    def _make_close_button(self, tab: BrowserTab) -> QToolButton:
-        normal_color = "#777777" if self.settings.current["ui_theme"] == "light" else "#888888"
-        btn = QToolButton()
-        btn.setText("×")
-        btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn.setFixedSize(33, 18)
-        btn.setStyleSheet(
-            "QToolButton { background: transparent; border: none; border-radius: 9px; "
-            f"color: {normal_color}; font-size: 15px; font-weight: bold; padding: 0px; margin: 0px 15px 0px 0px; }} "
-            "QToolButton:hover { background-color: rgba(255, 85, 85, 0.18); color: #ff5555; }"
+    def _apply_page_background(self, tab, url=None):
+        """Web sayfasının ARKA PLAN rengini ayarlar.
+
+        Kendi arka planını belirtmeyen sayfalar CSS standardı gereği BEYAZ
+        zemin üstüne siyah metin bekler. Eskiden koyu temada zemin #1a1a1a
+        yapılıyordu: arka plan tanımlamayan her sayfada (düz HTML, birçok
+        belge/dizin sayfası) metin koyu zeminde siyah kalıp okunmuyordu.
+        Artık web içeriği HER ZAMAN beyaz zemindedir (Chrome/Firefox);
+        yalnız gem:// dahili sayfalar yüklenirken beyaz parlama olmasın diye
+        temanın zemin rengini alır. Koyu web isteyen kullanıcı için
+        "force_dark_web" ayarı ayrıca vardır."""
+        view = getattr(tab, "view", None)
+        if view is None or view.page() is None:
+            return
+        url_str = url.toString() if isinstance(url, QUrl) else (url or "")
+        if url_str and (_is_gem_internal_page(url_str) or url_str.startswith("gem:")):
+            col = QColor(gem_styles_palette(self.settings.current["ui_theme"])["window_bg"])
+        else:
+            col = QColor("#ffffff")
+        view.page().setBackgroundColor(col)
+
+    def _close_button_style(self) -> str:
+        pal = gem_styles_palette(self.settings.current["ui_theme"])
+        return (
+            "QToolButton { background: transparent; border: none; border-radius: 5px; "
+            "padding: 0px; margin: 0px 6px 0px 0px; } "
+            f"QToolButton:hover {{ background-color: {pal['close_hover_bg']}; }} "
+            f"QToolButton:pressed {{ background-color: {pal['surface_pressed']}; }}"
         )
+
+    def _close_button_icon(self) -> QIcon:
+        pal = gem_styles_palette(self.settings.current["ui_theme"])
+        return gem_icons.get_icon("close", pal["icon_muted"], size=14)
+
+    def _make_close_button(self, tab: BrowserTab) -> QToolButton:
+        # Metin "×" yerine ikon setinden çizilen ✕: kalın font glyph'i her
+        # platformda farklı kalınlıkta ve hizada görünüyordu. Hover'da
+        # kırmızı yerine nötr bir daire (Chrome/Edge).
+        btn = QToolButton()
+        btn.setIcon(self._close_button_icon())
+        btn.setIconSize(QSize(14, 14))
+        btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn.setFixedSize(26, 20)
+        btn.setToolTip(_t("tab.close", self.lang) + "  (Ctrl+W)")
+        btn.setAccessibleName(_t("tab.close", self.lang))
+        btn.setStyleSheet(self._close_button_style())
         btn.clicked.connect(lambda: self.close_tab(self.tab_widget.indexOf(tab)))
         return btn
 
     def _refresh_close_buttons(self):
-        normal_color = "#777777" if self.settings.current["ui_theme"] == "light" else "#888888"
         bar = self.tab_widget.tabBar()
+        style, icon = self._close_button_style(), self._close_button_icon()
         for i in range(self.tab_widget.count()):
             btn = bar.tabButton(i, QTabBar.ButtonPosition.RightSide)
             if isinstance(btn, QToolButton):
-                btn.setStyleSheet(
-                    "QToolButton { background: transparent; border: none; border-radius: 9px; "
-                    f"color: {normal_color}; font-size: 15px; font-weight: bold; padding: 0px; margin: 0px 15px 0px 0px; }} "
-                    "QToolButton:hover { background-color: rgba(255, 85, 85, 0.18); color: #ff5555; }"
-                )
+                btn.setStyleSheet(style)
+                btn.setIcon(icon)
+                btn.setToolTip(_t("tab.close", self.lang) + "  (Ctrl+W)")
+        if isinstance(bar, ProgressTabBar):
+            pal = gem_styles_palette(self.settings.current["ui_theme"])
+            bar.set_theme_colors(pal["separator"])
+            bar.sync_close_buttons()
 
     def _update_tab_progress(self, tab: BrowserTab, value):
+        # Yenile ↔ Durdur düğmesi için yükleme durumu (sekme başına).
+        tab._gem_loading = value is not None and value < 100
+        if tab is self.current_tab():
+            self._update_reload_button()
         bar = self.tab_widget.tabBar()
         if isinstance(bar, ProgressTabBar):
+            was_loading = bar.is_loading(tab)
             bar.set_progress(tab, None if value is not None and value >= 100 else value)
+            now_loading = bar.is_loading(tab)
+            if was_loading != now_loading:
+                index = self.tab_widget.indexOf(tab)
+                if index != -1:
+                    if now_loading:
+                        # Halka favicon'un yerine çizilir; ikon geçici
+                        # olarak saydam yapılır (yerleşim aynı kalsın).
+                        self.tab_widget.setTabIcon(index, _transparent_icon(16, 16))
+                    else:
+                        base = getattr(tab, "_gem_base_icon", None)
+                        self.tab_widget.setTabIcon(index, base if base is not None else self._app_icon())
         # Dikey sidebar'daki yükleme çizgisi: yatay bar ile birebir aynı değer
         row = self._sidebar_rows.get(tab)
         if row is not None:
@@ -2003,6 +2720,7 @@ class MainWindow(QMainWindow):
                 row.set_progress(None if value is not None and value >= 100 else value)
             except RuntimeError:
                 # satır az önce deleteLater edilmiş olabilir
+                log.debug("RuntimeError — beklenen durum (sessizce yutuldu)", exc_info=True)
                 self._sidebar_rows.pop(tab, None)
 
     # ---------------- Site bazlı kalıcı zoom ----------------
@@ -2028,11 +2746,21 @@ class MainWindow(QMainWindow):
         try:
             host = self._zoom_host(tab.view.url())
         except RuntimeError:
+            log.debug("RuntimeError — beklenen durum (sessizce yutuldu)", exc_info=True)
             return
         if not host:
             return
         zmap = self._site_zoom_map()
-        factor = round(float(factor), 2)
+        # Aralık burada da kırpılır: normalde BrowserTab._set_zoom zaten
+        # ZOOM_MIN/MAX ile sınırlar, ama site_zoom haritası diske yazılan
+        # kalıcı durum olduğu için buraya bir de savunma katmanı konur
+        # (settings._sanitize de aralık dışı girdiyi düşürüyor).
+        try:
+            factor = float(factor)
+        except (TypeError, ValueError):
+            log.debug("TypeError, ValueError — beklenen durum (sessizce yutuldu)", exc_info=True)
+            return
+        factor = round(max(0.25, min(3.0, factor)), 2)
         if abs(factor - 1.0) < 0.005:
             zmap.pop(host, None)
         else:
@@ -2049,12 +2777,14 @@ class MainWindow(QMainWindow):
         try:
             host = self._zoom_host(url if url is not None else tab.view.url())
         except RuntimeError:
+            log.debug("RuntimeError — beklenen durum (sessizce yutuldu)", exc_info=True)
             return
         if not host:
             return
         try:
             saved = float(self._site_zoom_map().get(host, 0) or 0)
         except (TypeError, ValueError):
+            log.debug("TypeError, ValueError — beklenen durum (sessizce yutuldu)", exc_info=True)
             saved = 0.0
         if saved <= 0:
             if only_if_saved:
@@ -2103,6 +2833,7 @@ class MainWindow(QMainWindow):
                 "document.querySelectorAll('input[type=password]').length",
                 lambda n, t=tab, tk=pending["token"]: self._pw_save_probe_done(t, tk, n))
         except RuntimeError:
+            log.debug("RuntimeError — beklenen durum (sessizce yutuldu)", exc_info=True)
             pass
 
     def _pw_save_probe_done(self, tab, token, count):
@@ -2112,6 +2843,7 @@ class MainWindow(QMainWindow):
         try:
             count = int(count) if count is not None else 0
         except (TypeError, ValueError):
+            log.debug("TypeError, ValueError — beklenen durum (sessizce yutuldu)", exc_info=True)
             count = 0
         tab._gem_pending_save = None  # her yakalama için en fazla bir teklif
         if count > 0:
@@ -2132,12 +2864,12 @@ class MainWindow(QMainWindow):
             msg = (f"{host} için kayıtlı şifre farklı.\nHesap: {shown_user}\nŞifre güncellensin mi?"
                    if tr else
                    f"The saved password for {host} is different.\nAccount: {shown_user}\nUpdate it?")
-            title = "Şifreyi Güncelle" if tr else "Update Password"
+            title = _t("window.update_password", self.lang)
         else:
             msg = (f"{host} için şifre kaydedilsin mi?\nHesap: {shown_user}"
                    if tr else
                    f"Save the password for {host}?\nAccount: {shown_user}")
-            title = "Şifreyi Kaydet" if tr else "Save Password"
+            title = _t("window.save_password", self.lang)
         if not show_modern_confirm(self, msg, title=title, lang=self.lang):
             return
         # Kasa kilitliyse (ya da hiç yoksa) şimdi aç/oluştur
@@ -2147,13 +2879,14 @@ class MainWindow(QMainWindow):
             existing = self._find_vault_entry(host, username)
             if existing is None:
                 self.vault.add_entry(host, username, password)
-                done = "Şifre kasaya kaydedildi." if tr else "Password saved to the vault."
+                done = _t("window.password_saved_to_the_vault", self.lang)
             elif existing["password"] != password:
                 self.vault.update_entry(existing["id"], password=password)
-                done = "Kayıtlı şifre güncellendi." if tr else "Saved password updated."
+                done = _t("window.saved_password_updated", self.lang)
             else:
-                done = "Bu şifre zaten kayıtlı." if tr else "This password is already saved."
+                done = _t("window.this_password_is_already_saved", self.lang)
         except Exception as exc:  # sqlite/şifreleme hatası uygulamayı düşürmesin
+            log.exception("Exception — beklenmeyen hata (sessizce yutuldu)")
             show_modern_info(self, (f"Şifre kaydedilemedi: {exc}" if tr else f"Could not save password: {exc}"),
                              lang=self.lang, warning=True)
             return
@@ -2183,12 +2916,13 @@ class MainWindow(QMainWindow):
             if not local or not os.path.exists(local):
                 show_modern_info(
                     self,
-                    "Dosya bulunamadı." if self.lang == "tr" else "File not found.",
+                    _t("window.file_not_found", self.lang),
                     lang=self.lang, warning=True)
                 return
             try:
                 target = pdf_viewer.build_viewer_url(url.toString())
             except pdf_viewer.PdfViewerUnavailable:
+                log.exception("Exception — beklenmeyen hata (sessizce yutuldu)")
                 target = ""
             if target:
                 BrowserTab._apply_internal_page_settings(tab.web_page, target)
@@ -2234,6 +2968,7 @@ class MainWindow(QMainWindow):
                 QUrl.fromLocalFile(local_path).toString(), display_name=display,
                 download_url=source_url)
         except pdf_viewer.PdfViewerUnavailable:
+            log.exception("Exception — beklenmeyen hata (sessizce yutuldu)")
             target = ""
         if target:
             BrowserTab._apply_internal_page_settings(tab.web_page, target)
@@ -2257,7 +2992,7 @@ class MainWindow(QMainWindow):
         tab._gem_pdf_fetching = False
         if getattr(tab, "_gem_pdf_pending", None) == source_url:
             tab._gem_pdf_pending = None
-        msg = ("PDF indirilemedi: " if self.lang == "tr" else "Could not download the PDF: ") + error
+        msg = (_t("window.could_not_download_the_pdf", self.lang)) + error
         show_modern_info(self, msg, lang=self.lang, warning=True)
 
     def _handle_gem_action(self, tab, url):
@@ -2291,38 +3026,44 @@ class MainWindow(QMainWindow):
         # liste dışı: sessizce yoksay
 
     def _handle_bookmark_action(self, tab, action: str, payload: str):
-        """Yeni sekme sayfasının favori ekleme/silme istekleri."""
-        bookmarks = load_bookmarks()
+        """Yeni sekme sayfasının favori ekleme/silme istekleri.
+
+        Bu sayfa YALNIZ KÖK seviyedeki kutucukları gösterir; bu yüzden
+        ekleme köke, silme/düzenleme ise TÜM ağaçta (klasördeki bir kayıt
+        da buradan silinebilmelidir) yapılır.
+        """
         if action == "request_add_bookmark":
             dlg = BookmarkDialog(self)
             if dlg.exec():
                 name, b_url = dlg.get_data()
+                b_url = (b_url or "").strip()
                 if name and b_url:
-                    b_url = b_url.strip()
-                    if not (b_url.startswith("http://") or b_url.startswith("https://")):
+                    if not b_url.startswith(("http://", "https://")):
                         b_url = "https://" + b_url
-                    bookmarks.append({"name": name, "url": b_url})
-                    self._save_bookmarks_or_warn(bookmarks)
-                    self._refresh_new_tab_page(tab)
+                    if gem_bookmarks.add_bookmark(name, b_url) is None:
+                        show_modern_info(
+                            self,
+                            (_t("window.could_not_save_the_bookmark", self.lang)),
+                            lang=self.lang, warning=True)
+                        return
+                    self._bookmarks_refresh_ui(tab)
         elif action == "request_remove_bookmark":
-            if payload and show_modern_confirm(
+            found = gem_bookmarks.find_by_url(payload) if payload else None
+            if found is None:
+                return
+            if show_modern_confirm(
                     self,
-                    "Bu favoriyi silmek istiyor musunuz?" if self.lang == "tr"
-                    else "Do you want to delete this bookmark?",
-                    title="Favoriyi Sil" if self.lang == "tr" else "Delete Bookmark",
+                    _t("window.do_you_want_to_delete_this_bookmark", self.lang),
+                    title=_t("window.delete_bookmark", self.lang),
                     lang=self.lang, danger=True):
-                self._save_bookmarks_or_warn(
-                    [b for b in bookmarks if b.get("url") != payload])
-                self._refresh_new_tab_page(tab)
+                if gem_bookmarks.delete(found[0]["id"]):
+                    self._bookmarks_refresh_ui(tab)
         elif action == "request_edit_bookmark":
-            # Yeni sekmedeki kalem (düzenle) düğmesi. Bu eylem daha önce
-            # HİÇBİR beyaz listede yoktu, bu yüzden tıklamalar iki katmanda
-            # da düşüyor ve düğme ölüydü.
-            if not payload:
+            # Yeni sekmedeki kalem (düzenle) düğmesi.
+            found = gem_bookmarks.find_by_url(payload) if payload else None
+            if found is None:
                 return
-            old = next((b for b in bookmarks if b.get("url") == payload), None)
-            if old is None:
-                return
+            old = found[0]
             dlg = BookmarkDialog(self, old.get("name", ""), old.get("url", ""),
                                  editing=True)
             if not dlg.exec():
@@ -2331,21 +3072,48 @@ class MainWindow(QMainWindow):
             b_url = (b_url or "").strip()
             # Boşluk kontrolü ŞEMA EKLEMEDEN ÖNCE yapılmalı: "https://"
             # ile birleştirmek boş bir alanı geçerli görünen ama ölü bir
-            # favoriye çeviriyordu ve aşağıdaki kontrole hiç ulaşılamıyordu.
+            # favoriye çevirirdi.
             if not b_url:
                 return
-            if not (b_url.startswith("http://") or b_url.startswith("https://")):
+            if not b_url.startswith(("http://", "https://")):
                 b_url = "https://" + b_url
-            # URL değiştirilmiş olabilir; eski URL artık hiçbir yerde
-            # referans vermiyor, bu yüzden eşleşmeyi URL ile değil KONUM
-            # ile takip ediyoruz.
-            idx = bookmarks.index(old)
-            updated = dict(old)
-            updated["name"] = name or old.get("name", "")
-            updated["url"] = b_url
-            bookmarks[idx] = updated
-            self._save_bookmarks_or_warn(bookmarks)
-            self._refresh_new_tab_page(tab)
+            if gem_bookmarks.edit_bookmark(old["id"], name or old.get("name", ""),
+                                           b_url):
+                self._bookmarks_refresh_ui(tab)
+        elif action == "reorder_bookmarks":
+            # Yeni sekmedeki sürükle-bırak sıralaması. Sayfa, kutucukların
+            # yeni sırasını URL listesi olarak yollar; burada KÖK seviyedeki
+            # favoriler o sıraya göre dizilir, klasörler yerinde kalır.
+            #
+            # DİKKAT: URL değiştirilmişse yeni URL eskisini bulamaz; bu
+            # durumda kullanıcının listesi eski haliyle korunur (sessizce
+            # favorileri kaybetmektense hiçbir şey yapmamak yeğdir).
+            try:
+                order = json.loads(payload)
+            except (ValueError, TypeError):
+                log.debug("TypeError, ValueError — beklenen durum (sessizce yutuldu)", exc_info=True)
+                return
+            if not isinstance(order, list) or not order:
+                return
+            if gem_bookmarks.reorder_root(order):
+                self._bookmarks_refresh_ui(tab)
+        elif action == "open_accent_settings":
+            # Yeni sekmenin sağ alt köşesindeki "Özelleştir" düğmesi:
+            # Ayarlar'ı Görünüm bölümünde açar (tema, vurgu, arka plan).
+            self._open_settings_at("sec-appearance")
+        elif action == "omnibox_handoff":
+            # Yeni sekme sayfasındaki kutuya yazılmaya başlandı: yazım adres
+            # çubuğunda sürer (öneri listesi de orada açılır).
+            if tab is not self.current_tab():
+                return
+            text = (payload or "")[:2048]
+            self.url_bar.setFocus(Qt.FocusReason.OtherFocusReason)
+            self.url_bar.setText(text)
+            self.url_bar.deselect()
+            self.url_bar.setCursorPosition(len(text))
+            QTimer.singleShot(0, lambda: (self.url_bar.deselect(),
+                                          self.url_bar.setCursorPosition(len(self.url_bar.text()))))
+            self._on_url_text_edited(text)
 
     def _apply_internal_page_chrome(self, tab):
         """gem:// sekmelerine Chrome tarzı başlık ve favicon ver.
@@ -2358,6 +3126,7 @@ class MainWindow(QMainWindow):
         try:
             u = tab.view.url()
         except RuntimeError:
+            log.debug("RuntimeError — beklenen durum (sessizce yutuldu)", exc_info=True)
             return
         if u.scheme().lower() != "gem":
             return
@@ -2365,14 +3134,17 @@ class MainWindow(QMainWindow):
         meta = gem_internal_pages.page_meta(self.lang).get(host)
         if not meta:
             return
-        accent = gem_theme.get_accent_color(self.settings.current)
+        if host == "welcome" and "mode=import" not in u.query():
+            meta = dict(meta, title="Kurulum" if self.lang == "tr" else "Setup")
         try:
             idx = self.tab_widget.indexOf(tab)
             if idx != -1:
                 self.tab_widget.setTabToolTip(idx, meta["title"])
-            self._update_tab_icon(tab, gem_icons.get_icon(meta["icon"], accent, size=18))
+            self._update_tab_icon(tab, gem_icons.get_icon(
+                meta["icon"], self._theme_colors()["icon"], size=16))
             self._update_tab_title(tab, meta["title"])
         except RuntimeError:
+            log.debug("RuntimeError — beklenen durum (sessizce yutuldu)", exc_info=True)
             pass
 
     def _wire_internal_page_live_updates(self):
@@ -2393,6 +3165,7 @@ class MainWindow(QMainWindow):
                 lambda _rid: self._push_internal_page_data(
                     self._find_internal_tab_by_host("downloads")))
         except (RuntimeError, TypeError):
+            log.debug("RuntimeError, TypeError — beklenen durum (sessizce yutuldu)", exc_info=True)
             pass
 
     # ---------------- gem:// iç sayfaları ----------------
@@ -2405,6 +3178,7 @@ class MainWindow(QMainWindow):
                 if tab.view.url().scheme().lower() == "gem":
                     return tab
             except RuntimeError:
+                log.debug("RuntimeError — beklenen durum (sessizce yutuldu)", exc_info=True)
                 pass
         return None
 
@@ -2421,6 +3195,7 @@ class MainWindow(QMainWindow):
         try:
             cur = tab.view.url()
         except RuntimeError:
+            log.debug("RuntimeError — beklenen durum (sessizce yutuldu)", exc_info=True)
             return
         if cur.scheme().lower() != "gem":
             return
@@ -2434,15 +3209,24 @@ class MainWindow(QMainWindow):
                 payload = gem_internal_pages.history_payload(self)
             elif host == "passwords":
                 payload = gem_internal_pages.passwords_payload(self)
+            elif host == "bookmarks":
+                payload = gem_internal_pages.bookmarks_payload(self)
+            elif host == "welcome":
+                payload = self._setup_payload()
             else:
+                # "shortcuts" ve "error" sayfaları kendi verisini adresinde
+                # taşır (statik liste / hata ayrıntısı); Python'dan veri
+                # göndermeye gerek yoktur.
                 return
         except RuntimeError:
+            log.debug("RuntimeError — beklenen durum (sessizce yutuldu)", exc_info=True)
             return
         try:
             tab.view.page().runJavaScript(
                 "window.__gemApplyData(%s);" % json.dumps(
                     json.dumps(payload, ensure_ascii=False)))
         except RuntimeError:
+            log.debug("RuntimeError — beklenen durum (sessizce yutuldu)", exc_info=True)
             pass
 
     def _handle_internal_page_action(self, tab, action: str, payload: str):
@@ -2453,6 +3237,7 @@ class MainWindow(QMainWindow):
             try:
                 data = json.loads(payload)
             except (ValueError, TypeError):
+                log.debug("TypeError, ValueError — beklenen durum (sessizce yutuldu)", exc_info=True)
                 data = {}
 
         # SAYFA BAŞINA YETKİ. Güven kontrolü (_is_trusted_gem_source) yalnız
@@ -2463,6 +3248,10 @@ class MainWindow(QMainWindow):
         # yetkilerine sahip oluyordu. Her eylem artık yalnız SAHİBİ OLDUĞU
         # sayfadan kabul edilir.
         if not _internal_action_allowed(self._internal_page_of(tab), action):
+            return
+
+        if (self._handle_feature_action(action, payload, data)
+                or self._handle_setup_action(tab, action, payload, data)):
             return
 
         if action == "cancel":
@@ -2479,6 +3268,9 @@ class MainWindow(QMainWindow):
 
         elif action == "set_default_browser":
             self._action_set_default_browser()
+
+        elif action == "set_accent":
+            self._action_set_accent(payload)
 
         elif action == "toggle_download":
             self.download_manager.toggle_pause(payload)
@@ -2522,10 +3314,23 @@ class MainWindow(QMainWindow):
         elif action == "export_passwords_csv":
             self._action_passwords_export_csv()
 
+        elif action == "error_retry":
+            self._action_error_retry(tab, payload)
+
+        elif action == "error_new_tab":
+            self.add_new_tab()
+
+        elif action in ("bookmark_add", "bookmark_add_folder", "bookmark_edit",
+                        "bookmark_delete", "bookmark_move",
+                        "bookmark_import_html", "bookmark_export_html",
+                        "bookmark_select_folder"):
+            self._action_bookmarks_page(tab, action, payload)
+
     def _internal_page_of(self, tab) -> str:
         try:
             return (tab.view.url().host() or "").lower()
         except (RuntimeError, AttributeError):
+            log.debug("AttributeError, RuntimeError — beklenen durum (sessizce yutuldu)", exc_info=True)
             return ""
 
     def _close_internal_tab(self, tab):
@@ -2544,6 +3349,7 @@ class MainWindow(QMainWindow):
             if tab.view is None or tab.view.url().scheme().lower() != "gem":
                 return
         except RuntimeError:
+            log.debug("RuntimeError — beklenen durum (sessizce yutuldu)", exc_info=True)
             return
         idx = self.tab_widget.indexOf(tab)
         if idx == -1:
@@ -2553,6 +3359,31 @@ class MainWindow(QMainWindow):
         self.close_tab(idx, internal=True)
 
     # ---- ayarlar ----
+
+    def _action_set_accent(self, value: str):
+        """gem://settings > Vurgu Rengi — seçim anında canlı uygulama.
+
+        Sayfa kendi `--accent` değişkenini ANINDA günceller (yerel önizleme);
+        bu eylem kalıcılığı sağlar ve renk tüm uygulamaya yayılır:
+        QSS (sekme çubuğu, adres çubuğu, kaydırma çubukları), araç çubuğu
+        ikonları, pencere/sekme simgeleri ve AÇIK yeni sekme sayfaları.
+
+        `reload_tabs=False`: vurgu değişimi hiçbir web sayfasının
+        davranışını etkilemez, bu yüzden o sayfalar yeniden yüklenmez."""
+        hex_value = str(value or "").strip().lower()
+        if not gem_theme.is_valid_hex_color(hex_value):
+            return
+        s = self.settings.current
+        if s.get("accent_color", "").strip().lower() == hex_value:
+            return          # aynı renk: gereksiz disk yazımı ve yeniden boyama yok
+        s["accent_color"] = hex_value
+        if not self.settings.save():
+            show_modern_info(
+                self,
+                (_t("window.could_not_save_the_accent_color_file_syste", self.lang)),
+                lang=self.lang, warning=True)
+            return
+        self._apply_settings_to_browser(reload_tabs=False)
 
     def _action_save_settings(self, tab, data: dict):
         """gem://settings "Kaydet".
@@ -2572,14 +3403,16 @@ class MainWindow(QMainWindow):
         }
         # Aynı amaç: sayfa davranışını değiştiren ayarların ÖNCEki hâli
         # (yeniden yükleme kararı için, aşağıya bak).
-        _pre = {k: s.get(k) for k in ("force_dark_web", "js_enabled",
-                                      "load_images", "media_autoplay")}
+        _pre = {k: s.get(k) for k in ("ui_theme", "force_dark_web", "js_enabled",
+                                      "load_images", "media_autoplay",
+                                      "vpn_enabled", "spellcheck_enabled")}
 
         # --- VPN portu doğrulaması (sayfa da kontrol ediyor, burada da) ---
         port = data.get("vpn_port", s.get("vpn_port", 9050))
         try:
             port = int(port)
         except (TypeError, ValueError):
+            log.debug("TypeError, ValueError — beklenen durum (sessizce yutuldu)", exc_info=True)
             port = 9050
         if not (1 <= port <= 65535):
             show_modern_info(
@@ -2594,7 +3427,8 @@ class MainWindow(QMainWindow):
                        "vault_session_unlock", "js_enabled", "load_images",
                        "auto_restore_tabs", "media_autoplay",
                        "hardware_acceleration", "low_ram_mode", "vpn_enabled",
-                       "clear_data_on_exit")
+                       "clear_data_on_exit", "https_only", "privacy_headers",
+                       "spellcheck_enabled", "check_updates")
         for key in bool_fields:
             if key in data:
                 s[key] = str(data[key]).lower() in ("true", "1", "on", "yes")
@@ -2636,10 +3470,12 @@ class MainWindow(QMainWindow):
             s["tab_suspend_minutes"] = max(0.0, float(data.get("tab_suspend_minutes",
                                                              s["tab_suspend_minutes"])))
         except (TypeError, ValueError):
+            log.debug("TypeError, ValueError — beklenen durum (sessizce yutuldu)", exc_info=True)
             pass
         try:
             s["max_live_tabs"] = max(0, int(data.get("max_live_tabs", s["max_live_tabs"])))
         except (TypeError, ValueError):
+            log.debug("TypeError, ValueError — beklenen durum (sessizce yutuldu)", exc_info=True)
             pass
         s["vpn_port"] = port
 
@@ -2664,10 +3500,11 @@ class MainWindow(QMainWindow):
                     try:
                         os.remove(old)
                     except OSError:
+                        log.exception("OSError — beklenmeyen hata (sessizce yutuldu)")
                         pass
             except Exception as exc:
-                show_modern_info(self, ("Görsel kopyalanamadı: %s" if tr else
-                                       "Could not copy image: %s") % exc,
+                log.exception("Exception — beklenmeyen hata (sessizce yutuldu)")
+                show_modern_info(self, (_t("window.could_not_copy_image", self.lang)) % exc,
                                  lang=self.lang, warning=True)
         elif data.get("_clear_bg"):
             old = s.get("new_tab_background") or ""
@@ -2676,6 +3513,7 @@ class MainWindow(QMainWindow):
                 try:
                     os.remove(old)
                 except OSError:
+                    log.exception("OSError — beklenmeyen hata (sessizce yutuldu)")
                     pass
 
         # İzinleri sıfırla — YALNIZCA Kaydet'e basılınca uygulanır
@@ -2699,8 +3537,13 @@ class MainWindow(QMainWindow):
         _reload_keys = ("force_dark_web", "js_enabled", "load_images",
                         "media_autoplay")
         needs_reload = any(s.get(k) != _pre.get(k) for k in _reload_keys)
+        self._sync_setting("spellcheck_enabled", "check_updates")
         self._apply_settings_to_browser(reload_tabs=needs_reload)
+        if s["spellcheck_enabled"] and not _pre["spellcheck_enabled"]:
+            self._apply_spellcheck(announce=True)
         self._refresh_new_tab_pages_all()
+        if s.get("ui_theme") != _pre.get("ui_theme"):
+            QTimer.singleShot(0, self._reload_gem_pages)
 
         # Yeniden başlatma uyarısı: Chromium bayrakları başlangıçta okunduğu
         # için bu üç ayar çalışma anında değiştirilemez.
@@ -2710,6 +3553,13 @@ class MainWindow(QMainWindow):
                                ("low_ram_mode", False),
                                ("media_autoplay", False))
         )
+        # VPN yeni açıldıysa WebRTC'yi proxy'ye zorlayan bayrak ancak yeniden
+        # başlatınca etkinleşir; o ana dek görüntülü arama siteleri gerçek
+        # IP'yi görebilir.
+        if (s.get("vpn_enabled") and not _pre["vpn_enabled"]
+                and "webrtc-ip-handling-policy" not in os.environ.get(
+                    "QTWEBENGINE_CHROMIUM_FLAGS", "")):
+            needs_restart = True
         if needs_restart:
             show_modern_info(
                 self,
@@ -2728,6 +3578,7 @@ class MainWindow(QMainWindow):
                     if "gem_browser_new_tab" in t.view.url().toString():
                         self._refresh_new_tab_page(t)
                 except RuntimeError:
+                    log.debug("RuntimeError — beklenen durum (sessizce yutuldu)", exc_info=True)
                     pass
 
     def _action_pick_background(self, tab):
@@ -2745,6 +3596,7 @@ class MainWindow(QMainWindow):
             tab.view.page().runJavaScript(
                 "window.__gemBackgroundPicked(%s);" % json.dumps(path))
         except RuntimeError:
+            log.debug("RuntimeError — beklenen durum (sessizce yutuldu)", exc_info=True)
             pass
 
     def _action_clear_data(self, tab):
@@ -2755,17 +3607,18 @@ class MainWindow(QMainWindow):
                "Permanently delete cookies, cache, browsing history and the "
                "download list?")
         if not show_modern_confirm(self, msg,
-                                   title="Tarama Verilerini Temizle" if tr
-                                   else "Clear Browsing Data",
+                                   title=_t("window.clear_browsing_data", self.lang),
                                    lang=self.lang, danger=True):
             return
         try:
             self.shared_profile.cookieStore().deleteAllCookies()
         except RuntimeError:
+            log.debug("RuntimeError — beklenen durum (sessizce yutuldu)", exc_info=True)
             pass
         try:
             self.shared_profile.clearHttpCache()
         except (AttributeError, RuntimeError):
+            log.debug("AttributeError, RuntimeError — beklenen durum (sessizce yutuldu)", exc_info=True)
             pass
         if not self.is_incognito:
             self.persistent_history = []
@@ -2776,22 +3629,20 @@ class MainWindow(QMainWindow):
         dm._save_history()
         dm.history_changed.emit()
         show_modern_info(self,
-                         "Tarama verileri temizlendi." if tr
-                         else "Browsing data cleared.", lang=self.lang)
+                         _t("window.browsing_data_cleared", self.lang), lang=self.lang)
         self._push_internal_page_data(self._find_internal_tab_by_host("history"))
         self._push_internal_page_data(self._find_internal_tab_by_host("downloads"))
 
     def _action_set_default_browser(self):
-        tr = self.lang == "tr"
         from gem_browser.default_browser import set_as_default_browser, DefaultBrowserError
         try:
             set_as_default_browser()
         except DefaultBrowserError as exc:
+            log.exception("DefaultBrowserError — beklenmeyen hata (sessizce yutuldu)")
             show_modern_info(self, str(exc), lang=self.lang, warning=True)
         else:
             show_modern_info(self,
-                             "GEM Browser varsayılan tarayıcı olarak ayarlandı." if tr
-                             else "GEM Browser is now the default browser.",
+                             _t("window.gem_browser_is_now_the_default_browser", self.lang),
                              lang=self.lang)
         self._push_internal_page_data(self._find_internal_tab_by_host("settings"))
 
@@ -2804,6 +3655,7 @@ class MainWindow(QMainWindow):
                     if u.scheme().lower() == "gem" and (u.host() or "").lower() == host:
                         return t
                 except RuntimeError:
+                    log.debug("RuntimeError — beklenen durum (sessizce yutuldu)", exc_info=True)
                     continue
         return None
 
@@ -2816,6 +3668,7 @@ class MainWindow(QMainWindow):
             try:
                 info = dm.active_downloads.get(int(req_id))
             except (TypeError, ValueError):
+                log.debug("TypeError, ValueError — beklenen durum (sessizce yutuldu)", exc_info=True)
                 info = None
         if not info:
             return
@@ -2825,6 +3678,7 @@ class MainWindow(QMainWindow):
             elif callable(info.get("cancel_fn")):
                 info["cancel_fn"]()
         except RuntimeError:
+            log.debug("RuntimeError — beklenen durum (sessizce yutuldu)", exc_info=True)
             pass
 
     def _action_open_path(self, path: str, folder: bool = False):
@@ -2843,7 +3697,7 @@ class MainWindow(QMainWindow):
         msg = ("İndirme listesi temizlensin mi? İndirilen DOSYALAR silinmez." if tr
                else "Clear the download list? The downloaded FILES are not deleted.")
         if not show_modern_confirm(self, msg,
-                                   title="Listeyi Temizle" if tr else "Clear List",
+                                   title=_t("window.clear_list", self.lang),
                                    lang=self.lang, danger=True):
             return
         self.download_manager.history = []
@@ -2853,11 +3707,9 @@ class MainWindow(QMainWindow):
     # ---- geçmiş ----
 
     def _action_clear_history(self):
-        tr = self.lang == "tr"
-        msg = ("Tüm gezinme geçmişi kalıcı olarak silinsin mi?" if tr
-               else "Permanently delete all browsing history?")
+        msg = (_t("window.permanently_delete_all_browsing_history", self.lang))
         if not show_modern_confirm(self, msg,
-                                   title="Geçmişi Temizle" if tr else "Clear History",
+                                   title=_t("window.clear_history", self.lang),
                                    lang=self.lang, danger=True):
             return
         if self.is_incognito:
@@ -2880,10 +3732,9 @@ class MainWindow(QMainWindow):
         self._push_internal_page_data(tab)
 
     def _action_passwords_confirm(self, message: str) -> bool:
-        tr = self.lang == "tr"
         return show_modern_confirm(
             self, message,
-            title="Şifre Yöneticisi" if tr else "Password Manager",
+            title=_t("window.password_manager", self.lang),
             lang=self.lang, danger=True)
 
     def _action_passwords_add(self, tab):
@@ -2899,7 +3750,7 @@ class MainWindow(QMainWindow):
         if not (ok and user):
             return
         pwd, ok = QInputDialog.getText(
-            self, "Ekle" if tr else "Add", "Şifre:" if tr else "Password:",
+            self, _t("window.add", self.lang), _t("window.password", self.lang),
             QLineEdit.EchoMode.Password)
         if not (ok and pwd):
             return
@@ -2910,13 +3761,13 @@ class MainWindow(QMainWindow):
     def _action_passwords_delete(self, tab, entry_id: str):
         if self.vault is None:
             return
-        tr = self.lang == "tr"
         if not self._action_passwords_confirm(
-                ("Bu kayıt silinsin mi?" if tr else "Delete this entry?")):
+                (_t("window.delete_this_entry", self.lang))):
             return
         try:
             self.vault.remove_entry(int(entry_id))
         except (TypeError, ValueError):
+            log.debug("TypeError, ValueError — beklenen durum (sessizce yutuldu)", exc_info=True)
             return
         self._push_internal_page_data(tab)
 
@@ -2933,6 +3784,7 @@ class MainWindow(QMainWindow):
         try:
             entry = self.vault.get_entry_by_id(int(entry_id))
         except (TypeError, ValueError):
+            log.debug("TypeError, ValueError — beklenen durum (sessizce yutuldu)", exc_info=True)
             entry = None
         if not entry:
             return
@@ -2943,47 +3795,45 @@ class MainWindow(QMainWindow):
              if tr else
              "Username: %s\nPassword: %s" % (entry.get("username", ""),
                                              entry.get("password", ""))),
-            title=entry.get("site") or ("Şifreler" if tr else "Passwords"),
+            title=entry.get("site") or (_t("window.passwords", self.lang)),
             lang=self.lang)
 
     def _action_passwords_change(self, tab, entry_id: str):
         if self.vault is None:
             self._action_passwords_unlock_prompt(tab)
             return
-        tr = self.lang == "tr"
         if not self._confirm_master_password():
             return
         new_pwd, ok = QInputDialog.getText(
-            self, "Şifreyi Değiştir" if tr else "Change Password",
-            "Yeni şifre:" if tr else "New password:",
+            self, _t("window.change_password", self.lang),
+            _t("window.new_password", self.lang),
             QLineEdit.EchoMode.Password)
         if not (ok and new_pwd):
             return
         try:
             self.vault.update_entry(int(entry_id), password=new_pwd)
         except (TypeError, ValueError):
+            log.debug("TypeError, ValueError — beklenen durum (sessizce yutuldu)", exc_info=True)
             return
         self._push_internal_page_data(tab)
 
     def _action_passwords_import_csv(self, tab):
-        tr = self.lang == "tr"
         if self.vault is None:
             self._action_passwords_unlock_prompt(tab)
             return
         path, _ = QFileDialog.getOpenFileName(
-            self, "CSV Seç" if tr else "Select CSV", "", "CSV Files (*.csv)")
+            self, _t("window.select_csv", self.lang), "", "CSV Files (*.csv)")
         if not path:
             return
         try:
             n = import_csv_entries(self.vault, path)
         except Exception as exc:
-            show_modern_info(self, ("CSV okunamadı: %s" if tr else
-                                   "Could not read the CSV: %s") % exc,
+            log.exception("Exception — beklenmeyen hata (sessizce yutuldu)")
+            show_modern_info(self, (_t("window.could_not_read_the_csv", self.lang)) % exc,
                              lang=self.lang, warning=True)
             return
         self._reset_vault_lock_timer()
-        show_modern_info(self, ("%d şifre içe aktarıldı." if tr else
-                                "%d passwords imported.") % n, lang=self.lang)
+        show_modern_info(self, (_t("window.passwords_imported", self.lang)) % n, lang=self.lang)
         self._push_internal_page_data(tab)
 
     def _action_passwords_export_csv(self):
@@ -3006,14 +3856,14 @@ class MainWindow(QMainWindow):
         if not self._confirm_master_password():
             return
         path, _ = QFileDialog.getSaveFileName(
-            self, "CSV Olarak Kaydet" if tr else "Save as CSV", "", "CSV Files (*.csv)")
+            self, _t("window.save_as_csv", self.lang), "", "CSV Files (*.csv)")
         if not path:
             return
         try:
             n = export_csv_entries(self.vault, path)
         except Exception as exc:
-            show_modern_info(self, ("Yazılamadı: %s" if tr else
-                                   "Could not write: %s") % exc,
+            log.exception("Exception — beklenmeyen hata (sessizce yutuldu)")
+            show_modern_info(self, (_t("window.could_not_write", self.lang)) % exc,
                              lang=self.lang, warning=True)
             return
         show_modern_info(self, ("Dışa aktarma tamamlandı (%d kayıt). Bu dosyayı "
@@ -3022,17 +3872,272 @@ class MainWindow(QMainWindow):
                                 "somewhere secure.") % n,
                          lang=self.lang, warning=True)
 
-    def _confirm_master_password(self) -> bool:
+    # ---------------- gem://error ----------------
+    def _action_error_retry(self, tab, url_str: str):
+        """Hata sayfasındaki "Yeniden Yükle".
+
+        Adres gemaction ile gelir (sayfa kendi adresinden okuyor), bu yüzden
+        şema KONTROLÜ ZORUNLU: aksi halde gemaction kanalına erişebilen bir
+        sayfa keyfi şemayla gezindirebilirdi. Aynı kontrol
+        _open_bookmark_url'da da yapılır.
+        """
+        if not isinstance(tab, BrowserTab) or getattr(tab, "view", None) is None:
+            return
+        try:
+            from gem_browser.browser_tab import _WEB_SCHEMES
+            q = QUrl(url_str or "")
+            if (q.scheme() or "").lower() not in _WEB_SCHEMES:
+                # Adres yoksa/şema reddedilirse: geçmişteki bir adrese dön.
+                if tab.view.historyCount() > 0:
+                    tab.view.back()
+                return
+            if tab.is_suspended:
+                tab.restore()
+            self._enforce_max_live_tabs()
+            tab.view.setUrl(q)
+        except RuntimeError:
+            log.debug("RuntimeError — beklenen durum (sessizce yutuldu)", exc_info=True)
+            pass
+
+    # ---------------- gem://bookmarks ----------------
+    def _bookmarks_refresh_ui(self, tab=None):
+        """Favori ağacı DEĞİŞTİ: her görünümü tazele.
+
+        Üç ayrı yer favorileri gösterir (çubuk, yeni sekme kutucukları,
+        adres çubuğundaki yıldız); bunlardan yalnız birini tazelemek,
+        kullanıcıya "kaydım ama olmadı" gibi görünürdü.
+        """
+        try:
+            self._refresh_bookmarks_bar()
+            self._update_url_extras()
+            self._refresh_new_tab_pages_all()
+        except RuntimeError:
+            log.debug("RuntimeError — beklenen durum (sessizce yutuldu)", exc_info=True)
+            return
+        if isinstance(tab, BrowserTab):
+            self._push_internal_page_data(tab)
+
+    def _action_bookmarks_page(self, tab, action: str, payload: str):
+        """gem://bookmarks sayfasından gelen tüm eylemler."""
         tr = self.lang == "tr"
+        node_id = (payload or "").strip()
+
+        if action == "bookmark_select_folder":
+            # Kullanıcının sayfada seçtiği klasör pencerede saklanır; veri
+            # her gönderimde (ör. içe aktarma sonrası) aynı klasörü açar.
+            self._bookmarks_page_folder = node_id
+            return
+
+        if action == "bookmark_add":
+            parent_id = node_id or None
+            dlg = BookmarkDialog(self)
+            if not dlg.exec():
+                return
+            name, url = dlg.get_data()
+            url = (url or "").strip()
+            if not url:
+                return
+            if not url.startswith(("http://", "https://", "file://", "gem://")):
+                url = "https://" + url
+            if gem_bookmarks.add_bookmark(name, url, parent_id) is None:
+                show_modern_info(self, ("Favori kaydedilemedi." if tr
+                                       else "Could not save the bookmark."),
+                                 lang=self.lang, warning=True)
+                return
+            self._bookmarks_refresh_ui(tab)
+
+        elif action == "bookmark_add_folder":
+            parent_id = node_id or None
+            name, ok = QInputDialog.getText(
+                self, _t("window.new_folder", self.lang),
+                _t("window.folder_name", self.lang))
+            if not ok or not (name or "").strip():
+                return
+            node = gem_bookmarks.add_folder(name.strip(), parent_id)
+            if node is None:
+                return
+            # Yeni klasör seçili olsun: kullanıcı içine eklemek üzeredir.
+            self._bookmarks_page_folder = node["id"]
+            self._bookmarks_refresh_ui(tab)
+
+        elif action == "bookmark_edit":
+            found = gem_bookmarks.find_node(node_id)
+            if found is None:
+                return
+            node = found[0]
+            if gem_bookmarks.is_folder(node):
+                name, ok = QInputDialog.getText(
+                    self, _t("window.rename_folder", self.lang), _t("window.name", self.lang),
+                    text=node.get("name") or "")
+                if not ok or not (name or "").strip():
+                    return
+                if not gem_bookmarks.edit_folder(node_id, name.strip()):
+                    return
+            else:
+                dlg = BookmarkDialog(self, node.get("name", ""),
+                                     node.get("url", ""), editing=True)
+                if not dlg.exec():
+                    return
+                name, url = dlg.get_data()
+                url = (url or "").strip()
+                if not url:
+                    return
+                if not url.startswith(("http://", "https://", "file://", "gem://")):
+                    url = "https://" + url
+                if not gem_bookmarks.edit_bookmark(node_id, name, url):
+                    return
+            self._bookmarks_refresh_ui(tab)
+
+        elif action == "bookmark_delete":
+            found = gem_bookmarks.find_node(node_id)
+            if found is None:
+                return
+            node = found[0]
+            label = node.get("name") or node.get("url") or ""
+            if gem_bookmarks.is_folder(node):
+                question = (_t("window.delete_the_folder_and_all_bookmarks_inside", self.lang)) % label
+                title = _t("window.delete_folder", self.lang)
+            else:
+                question = (_t("window.delete_the_bookmark", self.lang)) % label
+                title = _t("window.delete_bookmark", self.lang)
+            if not show_modern_confirm(self, question, title=title,
+                                       lang=self.lang, danger=True):
+                return
+            if not gem_bookmarks.delete(node_id):
+                return
+            # Silinen klasör seçiliyse seçim kök'e döner; payload'a yansıması
+            # için pencere durumu da sıfırlanır.
+            if getattr(self, "_bookmarks_page_folder", "") == node_id:
+                self._bookmarks_page_folder = ""
+            self._bookmarks_refresh_ui(tab)
+
+        elif action == "bookmark_move":
+            found = gem_bookmarks.find_node(node_id)
+            if found is None:
+                return
+            dest = self._pick_bookmark_folder(node_id)
+            if dest is None:
+                return          # kullanıcı vazgeçti
+            if not gem_bookmarks.move(node_id, dest or None):
+                return
+            self._bookmarks_refresh_ui(tab)
+
+        elif action == "bookmark_import_html":
+            path, _ = QFileDialog.getOpenFileName(
+                self, _t("window.select_bookmark_file", self.lang),
+                "", _t("window.all_files", self.lang))
+            if not path:
+                return
+            result = gem_bookmarks.import_html(path)
+            if result.get("error"):
+                show_modern_info(
+                    self, (_t("window.could_not_read_the_file", self.lang)) % result["error"],
+                    lang=self.lang, warning=True)
+                return
+            if not result["count"] and not result["folders"]:
+                show_modern_info(
+                    self, (_t("window.no_bookmarks_found_in_that_file", self.lang)),
+                    lang=self.lang, warning=True)
+                return
+            message = ("%d favori içe aktarıldı" % result["count"]) if tr else \
+                ("%d bookmarks imported" % result["count"])
+            if result["skipped"]:
+                message += (" (%d tanesi zaten vardı)" % result["skipped"]
+                            if tr else " (%d already existed)" % result["skipped"])
+            show_modern_info(self, message, lang=self.lang)
+            self._bookmarks_refresh_ui(tab)
+
+        elif action == "bookmark_export_html":
+            path, _ = QFileDialog.getSaveFileName(
+                self, _t("window.save_bookmarks", self.lang),
+                os.path.join(os.path.expanduser("~"), "gem_bookmarks.html"),
+                "HTML (*.html)")
+            if not path:
+                return
+            try:
+                gem_paths.atomic_write_text(path, gem_bookmarks.export_html())
+            except OSError as exc:
+                log.exception("OSError — beklenmeyen hata (sessizce yutuldu)")
+                show_modern_info(self, (_t("window.could_not_write", self.lang)) % exc,
+                                 lang=self.lang, warning=True)
+                return
+            self._bookmarks_refresh_ui(tab)
+
+    def _warn_https_fallback(self, tab, http_url: str):
+        """https denemesi başarısız oldu, sayfa http ile açıldı.
+
+        Kullanıcı bunu bilmezse "HTTPS açtım, şifreli" sanar. Uyarı kartı
+        hem nedeni hem de ayarı gösterir.
+        """
+        tr = self.lang == "tr"
+        message = ("%s adresi https ile açılamadı, şifresiz bağlantıyla "
+                   "yeniden denendi. Ayarlar > Gizlilik > \"HTTPS önceliği\" "
+                   "seçeneğini kapatabilirsiniz." % http_url if tr else
+                   "%s could not be opened over https and was retried over an "
+                   "unencrypted connection. You can turn off Settings > "
+                   "Privacy > \"HTTPS first\"." % http_url)
+        show_modern_info(self, message,
+                         title="Bağlantı şifrelenemedi" if tr
+                         else "Connection could not be encrypted",
+                         lang=self.lang, warning=True)
+
+    def _pick_bookmark_folder(self, node_id: str):
+        """Bir düğümün taşınacağı klasörü sorar.
+
+        Dönüş: klasör id'si, "" (kök seviye) veya None (iptal).
+        Menüde kaynağın kendisi ve ALTINDAKİ tüm klasörler YOKTUR: taşıma
+        böyle bir hedefe yapılırsa ağaç döngüye dönüşür (bkz. bookmarks.move).
+        """
+        tree = gem_bookmarks.load()
+        located = gem_bookmarks.locate(node_id, tree)
+        if located is None:
+            return None
+        blocked = set()
+
+        def block_subtree(node):
+            blocked.add(node["id"])
+            for child in (node.get("children") or []):
+                if gem_bookmarks.is_folder(child):
+                    block_subtree(child)
+        for node in tree:
+            if node.get("id") == node_id and gem_bookmarks.is_folder(node):
+                block_subtree(node)
+
+        tr = self.lang == "tr"
+        menu = QMenu(self)
+        _fcol = self._theme_colors()["icon_muted"]
+        root_act = menu.addAction(gem_icons.get_icon("folder", _fcol, size=16),
+                                  "Kök seviye" if tr else "Top level")
+        root_act.setCheckable(True)
+        if located[1] is None:
+            root_act.setChecked(True)
+        folder_acts = {}
+        for fid, label, _depth in gem_bookmarks.flatten_folders(tree):
+            if fid in blocked:
+                continue
+            act = menu.addAction(gem_icons.get_icon("folder", _fcol, size=16), label)
+            act.setCheckable(True)
+            act.setData(fid)
+            folder_acts[fid] = act
+        if located[1] in folder_acts:
+            folder_acts[located[1]].setChecked(True)
+        chosen = menu.exec(self.cursor().pos())
+        if chosen is None:
+            return None
+        if chosen is root_act:
+            return ""
+        return chosen.data() or ""
+
+    def _confirm_master_password(self) -> bool:
         for _ in range(3):
             dlg = MasterPasswordDialog(mode="unlock", lang=self.lang, parent=self)
-            dlg.setWindowTitle("Ana Parolayı Onayla" if tr else "Confirm Master Password")
+            dlg.setWindowTitle(_t("window.confirm_master_password", self.lang))
             if dlg.exec() != QDialog.DialogCode.Accepted:
                 return False
             if verify_master_password(dlg.get_password()):
                 return True
             show_modern_info(self,
-                             "Yanlış ana parola." if tr else "Wrong master password.",
+                             _t("window.wrong_master_password", self.lang),
                              lang=self.lang, warning=True)
         return False
 
@@ -3047,25 +4152,8 @@ class MainWindow(QMainWindow):
             else:
                 _sp.Popen(["xdg-open", path])
         except Exception:
+            log.exception("Exception — beklenmeyen hata (sessizce yutuldu)")
             pass
-
-    def _save_bookmarks_or_warn(self, bookmarks) -> bool:
-        """Favoriyi kaydet; yazılamazsa kullanıcıyı bilgilendir.
-
-        Sessizce yutulduğunda kullanıcı yıldızın dolduğunu görüyor, favori
-        ise hiçbir zaman diske yazılmıyordu (disk dolu / salt-okunur config
-        dizini) — değişiklik uygulama kapanınca kayboluyordu."""
-        if save_bookmarks(bookmarks):
-            return True
-        show_modern_info(
-            self,
-            ("Favori kaydedilemedi (disk dolu veya config klasörüne yazma izni "
-             "yok). Değişiklik uygulama kapanınca kaybolacak."
-             if self.lang == "tr" else
-             "The bookmark could not be saved (disk full or the config folder "
-             "is not writable). It will be lost when the app closes."),
-            lang=self.lang, warning=True)
-        return False
 
     def _find_in_page(self):
         tab = self.current_tab()
@@ -3081,6 +4169,8 @@ class MainWindow(QMainWindow):
         else:
             self._was_maximized = self.isMaximized()
             self.showFullScreen()
+        # Tam ekranda üç çubuk da (sekme/gezinme/favoriler) gizlenir.
+        self._sync_chrome_visibility()
 
     def _suspend_interval_ms(self) -> int:
         """Ayarlanan uyutma süresinin milisaniye karşılığı; 0 = asla
@@ -3089,6 +4179,7 @@ class MainWindow(QMainWindow):
         try:
             mins = float(self.settings.current.get("tab_suspend_minutes", 4.0))
         except (TypeError, ValueError):
+            log.debug("TypeError, ValueError — beklenen durum (sessizce yutuldu)", exc_info=True)
             mins = 4.0
         if mins <= 0:
             return 0
@@ -3126,6 +4217,7 @@ class MainWindow(QMainWindow):
         try:
             limit = int(self.settings.current.get("max_live_tabs", 0))
         except (TypeError, ValueError):
+            log.debug("TypeError, ValueError — beklenen durum (sessizce yutuldu)", exc_info=True)
             limit = 0
         if limit <= 0:
             return
@@ -3151,7 +4243,7 @@ class MainWindow(QMainWindow):
         tab.suspend()
         index = self.tab_widget.indexOf(tab)
         if index != -1:
-            self.tab_widget.setTabIcon(index, gem_icons.get_icon("moon", "#8a8a8a"))
+            self.tab_widget.setTabIcon(index, gem_icons.get_icon("moon", self._theme_colors()["icon_muted"]))
         self._update_sleep_status()
         self._rebuild_vertical_sidebar()
         return True
@@ -3168,11 +4260,10 @@ class MainWindow(QMainWindow):
                 if tab.is_suspended:
                     sleeping += 1
         if sleeping > 0:
-            self.sleep_status_label.setText(f"🌙 {sleeping}/{total}")
-            self.sleep_status_label.setToolTip(
-                f"{sleeping} sekme RAM tasarrufu için uykuda. Uyandırmak için sekmeye tıklayın." if self.lang == "tr"
-                else f"{sleeping} tab(s) sleeping to save RAM. Click a tab to wake it up."
-            )
+            pal = gem_styles_palette(self.settings.current["ui_theme"])
+            self.sleep_status_label.setIcon(gem_icons.get_icon("moon", pal["icon_muted"], size=14))
+            self.sleep_status_label.setText(f"{sleeping}/{total}")
+            self.sleep_status_label.setToolTip(_t("sleep.tooltip", self.lang, n=sleeping))
             self.sleep_status_label.show()
         else:
             self.sleep_status_label.hide()
@@ -3187,17 +4278,20 @@ class MainWindow(QMainWindow):
                 icon = self._app_icon()
             elif icon is None or icon.isNull():
                 # favicon'suz harici sayfa: boş ikon yerine soluk küre
-                muted_col = "#777777" if self.settings.current["ui_theme"] == "light" else "#999999"
+                muted_col = gem_styles_palette(self.settings.current["ui_theme"])["icon_muted"]
                 icon = gem_icons.get_icon("globe", muted_col, size=16)
             # Ses göstergesi kapalıyken geri dönülebilsin diye son "normal"
             # ikonu sakla.
             tab._gem_base_icon = QIcon(icon)
-            self.tab_widget.setTabIcon(index, icon)
+            bar = self.tab_widget.tabBar()
+            if not (isinstance(bar, ProgressTabBar) and bar.is_loading(tab)):
+                self.tab_widget.setTabIcon(index, icon)
             row = self._sidebar_rows.get(tab)
             if row is not None:
                 try:
                     row.set_icon(icon)
                 except RuntimeError:
+                    log.debug("RuntimeError — beklenen durum (sessizce yutuldu)", exc_info=True)
                     self._sidebar_rows.pop(tab, None)
                     self._rebuild_vertical_sidebar()
 
@@ -3215,6 +4309,7 @@ class MainWindow(QMainWindow):
                     and not tab.is_suspended
                     and tab.view is not None)
         except RuntimeError:
+            log.debug("RuntimeError — beklenen durum (sessizce yutuldu)", exc_info=True)
             return False
 
     def _schedule_autofill_check(self, tab: BrowserTab, ok: bool):
@@ -3240,12 +4335,14 @@ class MainWindow(QMainWindow):
                 "document.querySelectorAll('input[type=password]').length",
                 lambda n: self._autofill_password_fields_found(tab, expected_url, n))
         except RuntimeError:
+            log.debug("RuntimeError — beklenen durum (sessizce yutuldu)", exc_info=True)
             pass  # sekme ara olayda silindiyse sessizce çık
 
     def _autofill_password_fields_found(self, tab: BrowserTab, url: str, count):
         try:
             count = int(count) if count is not None else 0
         except (TypeError, ValueError):
+            log.debug("TypeError, ValueError — beklenen durum (sessizce yutuldu)", exc_info=True)
             return
         if count <= 0 or not self._tab_is_live(tab):
             return
@@ -3253,6 +4350,7 @@ class MainWindow(QMainWindow):
             if tab.view.url().toString() != url:
                 return
         except RuntimeError:
+            log.debug("RuntimeError — beklenen durum (sessizce yutuldu)", exc_info=True)
             return  # sekme ara olayda silindi
         # GÜVENLİK: şifre yalnızca HTTPS sayfalara doldurulur — düz HTTP'de
         # doldurma, kimlik bilgilerinin ağda düz metin sızmasına yol açar.
@@ -3273,7 +4371,7 @@ class MainWindow(QMainWindow):
                 if self.lang == "tr" else
                 "A login form was detected on this page. Your saved password "
                 "may be in the vault; unlock the vault to fill it.",
-                title="Şifre Otomatik Doldurma" if self.lang == "tr" else "Autofill Password",
+                title=_t("window.autofill_password", self.lang),
                 lang=self.lang)
             if not ok:
                 tab._gem_autofill_offered_url = url
@@ -3305,13 +4403,13 @@ class MainWindow(QMainWindow):
             return
         # Çoklu hesap: hesap başına bir buton taşıyan seçim kartı.
         # Kartın metni o sayfanın host'u olmalı; bu değişken önceden
-        # tanımsızdı ve _run_overlay'a geçirilmesi NameError veriyordu.
+        # tanımsızdı ve kart açılırken NameError veriyordu.
         host = QUrl(url).host() or url
         tr = self.lang == "tr"
         buttons = [((e.get("username") or e.get("site") or f"hesap {i+1}"), f"acct{i}")
                    for i, e in enumerate(accounts[:5])]
         buttons.append(("Vazgeç" if tr else "Cancel", "cancel"))
-        role = _run_overlay(
+        role = show_modern_choice(
             self,
             "Hangi hesap doldurulsun?" if tr else "Which account to fill?",
             host, buttons, icon_glyph='🔑')
@@ -3319,6 +4417,7 @@ class MainWindow(QMainWindow):
             try:
                 _fill_with(accounts[int(role[4:])])
             except (IndexError, ValueError):
+                log.exception("IndexError, ValueError — beklenmeyen hata (sessizce yutuldu)")
                 pass  # bozuk/elle üretilmiş rol değeri: sessizce geç
 
     def _fill_login_form(self, tab: BrowserTab, username: str, password: str):
@@ -3352,6 +4451,7 @@ class MainWindow(QMainWindow):
             if (user) setVal(user, {json.dumps(username)});
         }})();""")
         except RuntimeError:
+            log.debug("RuntimeError — beklenen durum (sessizce yutuldu)", exc_info=True)
             pass
 
     def close_tab(self, index: int, internal: bool = False):
@@ -3362,6 +4462,13 @@ class MainWindow(QMainWindow):
         sekmeyi kapat, tarayıcı da kapanacak" uyarısı GÖSTERİLMEZ, yoksa
         kullanıcı ayarlardan çıkmak için tarayıcıyı kapatmak zorunda kalır.
         Kalan sekme yoksa normal bir yeni sekme açılır."""
+        # Açık olan sekme önizlemesini hemen kapat. Bu kart o sekmeye
+        # BAĞLIYDI ve kapatma hiçbir yerden tetiklenmediği için, o
+        # sekme kapanınca kart ekranda kalıyordu; bir sonraki önizleme
+        # açılana dek de kalıyordu (ölçüldü). Sekme kapatma düğmesi bir
+        # QToolButton olduğu için tıklama şeride ulaşıp mousePressEvent'i
+        # tetiklemediği için önceki tek kapatma yolu buraya düşmüyordu.
+        self.hide_hover_preview()
         widget = (self.tab_widget.widget(index)
                   if index != -1 else self.tab_widget.currentWidget())
         if widget is None:
@@ -3399,10 +4506,8 @@ class MainWindow(QMainWindow):
             # Son sekme zaten "Yeni Sekme": kapatma uyarısı BURADA çıkar.
             if show_modern_confirm(
                     self,
-                    "Bu sekmeyi kapatırsanız tarayıcı da kapanacaktır. Emin misiniz?"
-                    if self.lang == "tr" else
-                    "Closing this tab will also close the browser. Are you sure?",
-                    title="Son sekmeyi kapat" if self.lang == "tr" else "Close last tab",
+                    _t("window.closing_this_tab_will_also_close_the_brows", self.lang),
+                    title=_t("window.close_last_tab", self.lang),
                     lang=self.lang, danger=True):
                 self.close()
             return
@@ -3434,6 +4539,7 @@ class MainWindow(QMainWindow):
                 widget.deleteLater()
             self._update_sleep_status()
             self._rebuild_vertical_sidebar()
+            self._schedule_session_save()
 
         bar = self.tab_widget.tabBar()
         if isinstance(bar, ProgressTabBar):
@@ -3447,6 +4553,7 @@ class MainWindow(QMainWindow):
     def _on_tab_changed(self, index: int):
         self._reset_vault_lock_timer()
         self._hide_suggestions()
+        self._sync_setup_stage()
         current_tab = self.current_tab()
         if not current_tab: return
         woke_up = False
@@ -3466,6 +4573,7 @@ class MainWindow(QMainWindow):
         if _is_gem_internal_page(current_url): self.url_bar.clear()
         else: self._set_url_bar_text(current_url)
         self._update_nav_buttons()
+        self._update_reload_button()
         if woke_up: self._update_sleep_status()
         self._rebuild_vertical_sidebar()
 
@@ -3481,6 +4589,7 @@ class MainWindow(QMainWindow):
             try:
                 row.set_selected(t is current_tab)
             except RuntimeError:
+                log.debug("RuntimeError — beklenen durum (sessizce yutuldu)", exc_info=True)
                 pass
         # Eski sekmelerde bekleyen izin kartları: sekme değişince reddet
         # (Chrome davranışı — baloncuk yalnızca kendi sekmesinde yaşar).
@@ -3500,15 +4609,17 @@ class MainWindow(QMainWindow):
     def _update_tab_title(self, tab: BrowserTab, title: str):
         index = self.tab_widget.indexOf(tab)
         if index == -1: return
-        default_title = "Yeni Sekme" if self.lang == "tr" else "New Tab"
+        default_title = _t("window.new_tab", self.lang)
         full_title = title or default_title
-        short_title = (title[:25] + "..." if len(title) > 25 else title) or default_title
         tab._gem_full_title = full_title
 
         self.tab_widget.setTabToolTip(index, "")
 
+        # Elle 25 karakterde kesme kaldırıldı: QTabBar elideMode ile
+        # sekmenin GERÇEK genişliğine göre kısaltır (geniş sekmede tam
+        # başlık görünür, darda "…" ile biter).
         pinned = bool(tab.property("pinned"))
-        self.tab_widget.setTabText(index, "" if pinned else short_title)
+        self.tab_widget.setTabText(index, "" if pinned else full_title)
         # Dikey sidebar: tam yeniden kurulum yerine satırda yerinde başlık
         # güncelle (her başlık değişiminde tüm satır widget'ları yeniden
         # yaratılıyordu — dikey moddaki en büyük takılma kaynağıydı).
@@ -3517,6 +4628,7 @@ class MainWindow(QMainWindow):
             try:
                 row.set_title(full_title)
             except RuntimeError:
+                log.debug("RuntimeError — beklenen durum (sessizce yutuldu)", exc_info=True)
                 self._sidebar_rows.pop(tab, None)
                 self._rebuild_vertical_sidebar()
         else:
@@ -3526,6 +4638,7 @@ class MainWindow(QMainWindow):
             self._update_window_title(full_title)
 
     def _update_tab_url(self, tab: BrowserTab, url: QUrl):
+        self._sync_setup_stage()
         # Bekleyen uzak-PDF isteği varken BAŞKA bir sayfaya gezinildi:
         # indirme bitse bile görüntüleyici o sayfanın üstüne yüklenmesin.
         # DİKKAT: urlChanged, acceptNavigationRequest ile ENGELLENMİŞ pdf
@@ -3553,7 +4666,7 @@ class MainWindow(QMainWindow):
             index = self.tab_widget.indexOf(tab)
             if index != -1:
                 if getattr(tab, "_muted", False):
-                    icon = gem_icons.get_icon("volume-off", "#e67e22", size=16)
+                    icon = gem_icons.get_icon("volume-off", self._theme_colors()["icon"], size=16)
                 else:
                     icon = self._app_icon()
                 tab._gem_base_icon = QIcon(icon)
@@ -3563,7 +4676,10 @@ class MainWindow(QMainWindow):
                     try:
                         row.set_icon(icon)
                     except RuntimeError:
+                        log.debug("RuntimeError — beklenen durum (sessizce yutuldu)", exc_info=True)
                         self._sidebar_rows.pop(tab, None)
+        if not tab.is_suspended:
+            self._apply_page_background(tab, url)
         if tab == self.current_tab() and not (_is_gem_internal_page(url.toString())):
             self._set_url_bar_text(url.toString())
         if tab == self.current_tab():
@@ -3581,110 +4697,143 @@ class MainWindow(QMainWindow):
         return QUrl("")
 
     def _update_url_extras(self):
-        """Adres çubuğunun güvenlik göstergesini (kilit) ve favori
-        yıldızını, o anki sayfaya göre günceller."""
+        """Adres çubuğunun SOL göstergesini ve favori yıldızını, o anki
+        sayfaya göre günceller.
+
+        Solda HER ZAMAN tek bir ikon durur (kilit / uyarı / dosya / GEM
+        logosu / arama). Eskiden ikon yalnız http(s) sayfalarında
+        görünüyordu; diğer sayfalarda alan boş kalıyor ve metin sayfadan
+        sayfaya farklı konumdan başlıyordu."""
         url = self._current_page_url()
         url_str = url.toString()
-        is_new_tab_page = _is_gem_internal_page(url_str)
-        is_page = bool(url_str) and url_str != "about:blank" and not is_new_tab_page
-        accent = gem_theme.get_accent_color(self.settings.current)
-        is_light = self.settings.current["ui_theme"] == "light"
-
+        is_new_tab_page = _is_new_tab_page_url(url_str)
+        is_temp_internal = _is_gem_internal_page(url_str)
         scheme = url.scheme()
-        if is_page and scheme in ("http", "https"):
-            self.security_action.setVisible(True)
-            if scheme == "https":
-                # left_pad: ikon alanın en soluna yapışık durmasın, içeride
-                # nefes alan bir konumda dursun (kullanıcı isteği).
-                self.security_action.setIcon(gem_icons.get_icon("lock", accent, size=14))
-                self.security_action.setToolTip(
-                    "Güvenli bağlantı (HTTPS)" if self.lang == "tr" else "Secure connection (HTTPS)")
-            else:
-                self.security_action.setIcon(gem_icons.get_icon("lock", "#e67e22", size=14))
-                self.security_action.setToolTip(
-                    "Güvensiz bağlantı (HTTP)" if self.lang == "tr" else "Not secure (HTTP)")
-        else:
-            self.security_action.setVisible(False)
+        is_gem = scheme == "gem"
+        is_web = bool(url_str) and scheme in ("http", "https") and not is_temp_internal
+        accent = gem_theme.get_accent_color(self.settings.current)
+        theme = self.settings.current["ui_theme"]
+        pal = gem_styles_palette(theme)
+        L = self.lang
 
-        # Yeni sekmede soldaki alan boş kalmasın diye arama ikonu. Yalnız
-        # yeni sekme sayfasında görünür; PDF görüntüleyici ve normal
-        # sayfalarda gizlidir (orada zaten kilit ikonu var).
-        if _is_new_tab_page_url(url_str):
-            self.new_tab_search_action.setVisible(True)
-            self.new_tab_search_action.setIcon(gem_icons.get_icon("search", accent, size=14))
-            self.new_tab_search_action.setToolTip(
-                "Web'de arayın veya bir URL girin" if self.lang == "tr"
-                else "Search the web or enter a URL")
-        else:
-            self.new_tab_search_action.setVisible(False)
+        self.url_bar.set_colors(pal["text_strong"], pal["text_subtle"])
 
-        if is_page:
+        self.security_action.setVisible(True)
+        self._address_icon_focuses = False
+        if is_web and self._has_certificate_override(url):
+            icon, tip = gem_icons.get_icon("warning", pal["warning"], size=14), _t("url.bad_certificate", L)
+        elif is_web and scheme == "https":
+            icon, tip = gem_icons.get_icon("lock", pal["icon_muted"], size=14), _t("url.secure", L)
+        elif is_web:
+            icon, tip = gem_icons.get_icon("warning", pal["warning"], size=14), _t("url.insecure", L)
+        elif is_new_tab_page or not url_str or url_str == "about:blank":
+            # Yeni sekmede güvenlik göstergesi yerine arama ikonu; tıklayınca
+            # adres çubuğuna odaklanır.
+            self._address_icon_focuses = True
+            icon, tip = gem_icons.get_icon("search", pal["icon_muted"], size=14), _t("url.placeholder", L)
+        elif is_gem or is_temp_internal:
+            icon, tip = self._app_icon(), _t("url.internal", L)
+        elif scheme == "file":
+            icon, tip = gem_icons.get_icon("file", pal["icon_muted"], size=14), _t("url.local_file", L)
+        else:
+            icon, tip = gem_icons.get_icon("globe", pal["icon_muted"], size=14), ""
+        self.security_action.setIcon(icon)
+        self.security_action.setToolTip(tip)
+
+        # Yıldız yalnız GERÇEK web sayfalarında (gem:// ayarlar/geçmiş gibi
+        # dahili sayfaları favorilemek anlamsız).
+        if is_web or (scheme == "file" and not is_temp_internal):
             self.star_action.setVisible(True)
-            bookmarks = load_bookmarks()
-            is_bookmarked = any(b.get("url") == url_str for b in bookmarks)
+            # Yıldız TÜM ağaçta arar (klasördeki bir kayıt da "favori"dir).
+            is_bookmarked = gem_bookmarks.find_by_url(url_str) is not None
             if is_bookmarked:
                 self.star_action.setIcon(gem_icons.get_icon("star", accent, size=16))
-                self.star_action.setToolTip(
-                    "Favorilerden kaldır" if self.lang == "tr" else "Remove from bookmarks")
+                self.star_action.setToolTip(_t("url.bookmark_remove", L))
             else:
-                muted = "#777777" if is_light else "#888888"
-                self.star_action.setIcon(gem_icons.get_icon("star", muted, size=16))
-                self.star_action.setToolTip(
-                    "Favorilere ekle" if self.lang == "tr" else "Add to bookmarks")
+                self.star_action.setIcon(gem_icons.get_icon("star-outline", pal["icon_muted"], size=16))
+                self.star_action.setToolTip(_t("url.bookmark_add", L))
         else:
             self.star_action.setVisible(False)
 
     def _toggle_bookmark(self):
-        """Adres çubuğundaki yıldız: o anki sayfayı favorilere ekler/kaldırır."""
+        """Adres çubuğundaki yıldız: o anki sayfayı favorilere ekler/kaldırır.
+
+        Favoriler artık klasörlü bir ağaçta (bkz. gem_browser.bookmarks).
+        Yıldız KÖK seviyeye ekler/çıkarır; "favoride var mı?" sorusu TÜM
+        ağaç için yanıtlanır — aksi halde bir klasördeki kayıt için yıldız
+        hep boş görünür, ikinci kez basınca kopya kayıt eklenirdi.
+        """
         url = self._current_page_url()
         url_str = url.toString()
         if not url_str or url_str == "about:blank":
             return
-        bookmarks = load_bookmarks()
-        if any(b.get("url") == url_str for b in bookmarks):
-            bookmarks = [b for b in bookmarks if b.get("url") != url_str]
+        found = gem_bookmarks.find_by_url(url_str)
+        if found is not None:
+            if not gem_bookmarks.delete(found[0]["id"]):
+                show_modern_info(
+                    self,
+                    (_t("window.could_not_remove_the_bookmark", self.lang)),
+                    lang=self.lang, warning=True)
+                return
         else:
             tab = self.current_tab()
             title = ""
             if isinstance(tab, BrowserTab):
-                title = getattr(tab, "_gem_full_title", "") or (tab.view.title() if tab.view is not None else "")
-            bookmarks.append({"name": title or url_str, "url": url_str})
-        if not self._save_bookmarks_or_warn(bookmarks):
-            return
-        self._update_url_extras()
-        # Açık olan yeni sekme sayfaları güncel favorileri görsün.
-        for i in range(self.tab_widget.count()):
-            t = self.tab_widget.widget(i)
-            if isinstance(t, BrowserTab) and not t.is_suspended and t.view is not None:
-                cur = t.view.url().toString()
-                if cur.startswith("file://") and "gem_browser_new_tab" in cur:
-                    self._refresh_new_tab_page(t)
+                title = getattr(tab, "_gem_full_title", "") or (
+                    tab.view.title() if tab.view is not None else "")
+            if gem_bookmarks.add_bookmark(title or url_str, url_str) is None:
+                show_modern_info(
+                    self,
+                    ("Favori kaydedilemedi (disk dolu veya config klasörüne "
+                     "yazma izni yok)." if self.lang == "tr" else
+                     "The bookmark could not be saved (disk full or the config "
+                     "folder is not writable)."),
+                    lang=self.lang, warning=True)
+                return
+        self._bookmarks_refresh_ui()
+
+    def _has_certificate_override(self, url: QUrl) -> bool:
+        page = getattr(self.current_tab(), "web_page", None)
+        return page is not None and page.has_certificate_override(url)
+
+    def _on_address_icon(self):
+        if getattr(self, "_address_icon_focuses", False):
+            self._focus_url_bar()
+        else:
+            self._show_security_info()
 
     def _show_security_info(self):
         url = self._current_page_url()
         host = url.host() or (url.toString()[:40] if url.toString() else "")
-        if url.scheme() == "https":
+        bad_cert = self._has_certificate_override(url)
+        if bad_cert:
+            msg = (f"{host} geçersiz bir sertifika kullanıyor ve siz yine de devam ettiniz. "
+                   "Sitenin kimliği doğrulanamıyor; gizli bilgilerinizi girmeyin.") if self.lang == "tr" else \
+                  (f"{host} uses an invalid certificate and you chose to continue. "
+                   "Its identity cannot be verified; avoid entering sensitive information.")
+            title = _t("window.not_secure", self.lang)
+        elif url.scheme() == "https":
             msg = (f"{host} güvenli bir HTTPS bağlantısı üzerinden yükleniyor. "
                    "Sitenin kimliği doğrulanır ve trafik şifrelenir.") if self.lang == "tr" else \
                   (f"{host} is loaded over a secure HTTPS connection. "
                    "Its identity is verified and traffic is encrypted.")
-            title = "Güvenli Bağlantı" if self.lang == "tr" else "Secure Connection"
+            title = _t("window.secure_connection", self.lang)
         else:
             msg = (f"{host} şifrelenmemiş bir HTTP bağlantısı üzerinden yükleniyor. "
                    "Verileriniz ağ üzerinde düz metin taşınabilir; gizli bilgilerinizi girmeyin.") if self.lang == "tr" else \
                   (f"{host} is loaded over an unencrypted HTTP connection. "
                    "Your data travels in plain text; avoid entering sensitive information.")
-            title = "Güvensiz Bağlantı" if self.lang == "tr" else "Not Secure"
-        show_modern_info(self, msg, title=title, lang=self.lang, warning=(url.scheme() != "https"))
+            title = _t("window.not_secure", self.lang)
+        warning = bad_cert or url.scheme() != "https"
+        if not self._show_site_card(title, msg, warning):
+            show_modern_info(self, msg, title=title, lang=self.lang, warning=warning)
 
     def _open_file_dialog(self):
         """Ctrl+O: yerel dosya seçip sekmede aç (PDF'ler görüntüleyicide)."""
         lang = self.lang
-        filter_str = ("PDF (*.pdf);;HTML (*.htm *.html);;Tüm Dosyalar (*)"
-                      if lang == "tr" else
-                      "PDF (*.pdf);;HTML (*.htm *.html);;All Files (*)")
+        filter_str = (_t("window.pdf_pdf_html_htm_html_all_files", lang))
         path, _ = QFileDialog.getOpenFileName(
-            self, "Dosya Aç" if lang == "tr" else "Open File",
+            self, _t("window.open_file", lang),
             os.path.expanduser("~"), filter_str)
         if path:
             self._open_local_path(path)
@@ -3704,6 +4853,7 @@ class MainWindow(QMainWindow):
             try:
                 target = pdf_viewer.build_viewer_url(QUrl.fromLocalFile(path).toString())
             except pdf_viewer.PdfViewerUnavailable:
+                log.exception("Exception — beklenmeyen hata (sessizce yutuldu)")
                 target = ""
             if target:
                 BrowserTab._apply_internal_page_settings(tab.web_page, target)
@@ -3732,6 +4882,7 @@ class MainWindow(QMainWindow):
             try:
                 w = w.parentWidget()
             except (RuntimeError, AttributeError):
+                log.debug("AttributeError, RuntimeError — beklenen durum (sessizce yutuldu)", exc_info=True)
                 break
         return False
 
@@ -3820,7 +4971,7 @@ class MainWindow(QMainWindow):
         safe = "".join(c for c in title if c not in '\\/:*?"<>|').strip() or "sayfa"
         default_path = os.path.join(os.path.expanduser("~"), f"{safe}.pdf")
         path, _ = QFileDialog.getSaveFileName(
-            self, "PDF Olarak Kaydet" if lang == "tr" else "Save as PDF",
+            self, _t("window.save_as_pdf", lang),
             default_path, "PDF (*.pdf)")
         if not path:
             return
@@ -3838,9 +4989,7 @@ class MainWindow(QMainWindow):
             else:
                 show_modern_info(
                     self,
-                    "PDF yazılamadı. Hedef klasör yazılabilir değil veya disk dolu olabilir."
-                    if lang == "tr" else
-                    "Could not write the PDF. The target folder may not be writable or the disk is full.",
+                    _t("window.could_not_write_the_pdf_the_target_folder", lang),
                     lang=lang, warning=True)
 
         # PyQt6'da printToPdf(path) void (None) döner ve işlem bittiğinde
@@ -3851,6 +5000,7 @@ class MainWindow(QMainWindow):
                     try:
                         page.pdfPrintingFinished.disconnect(_on_pdf_done)
                     except (TypeError, RuntimeError):
+                        log.debug("RuntimeError, TypeError — beklenen durum (sessizce yutuldu)", exc_info=True)
                         pass
                     _notify_result(out_path, bool(ok))
             page.pdfPrintingFinished.connect(_on_pdf_done)
@@ -3858,6 +5008,7 @@ class MainWindow(QMainWindow):
         try:
             page.printToPdf(path)
         except Exception:
+            log.exception("Exception — beklenmeyen hata (sessizce yutuldu)")
             _notify_result(path, False)
 
     def _save_page(self):
@@ -3895,11 +5046,10 @@ class MainWindow(QMainWindow):
         index = self.tab_widget.indexOf(tab)
         if index == -1:
             return
-        accent = gem_theme.get_accent_color(self.settings.current)
         if muted:
-            icon = gem_icons.get_icon("volume-off", "#e67e22", size=16)
+            icon = gem_icons.get_icon("volume-off", self._theme_colors()["icon"], size=16)
         elif audible:
-            icon = gem_icons.get_icon("volume", accent, size=16)
+            icon = gem_icons.get_icon("volume", self._theme_colors()["icon"], size=16)
         else:
             base = getattr(tab, "_gem_base_icon", None)
             icon = base if base is not None else self._app_icon()
@@ -3911,6 +5061,7 @@ class MainWindow(QMainWindow):
             try:
                 row.set_icon(icon)
             except RuntimeError:
+                log.debug("RuntimeError — beklenen durum (sessizce yutuldu)", exc_info=True)
                 self._sidebar_rows.pop(tab, None)
 
     def _tab_search(self):
@@ -3970,8 +5121,7 @@ class MainWindow(QMainWindow):
     def _reload_page(self): tab = self.current_tab(); (tab.view.reload() if tab and not tab.is_suspended else None)
 
     def _set_url_bar_text(self, text: str) -> None:
-        self.url_bar.setText(text)
-        self.url_bar.setCursorPosition(0)
+        self.url_bar.set_url(text)
 
     def _load_url_from_bar(self):
         self._reset_vault_lock_timer()
@@ -3987,6 +5137,10 @@ class MainWindow(QMainWindow):
                     input_text,
                     engine=self.settings.current.get("search_engine", "brave"),
                     custom_url=self.settings.current.get("custom_search_url", ""),
+                    # HTTPS-Only: yazılan http:// adresi önce https:// ile
+                    # denenir (router katmanı; sayfa katmanındaki yükseltme
+                    # bağlantılar/başka kaynaklar için de geçerlidir).
+                    https_only=bool(self.settings.current.get("https_only", False)),
                 ))
 
     def closeEvent(self, event):
@@ -4013,6 +5167,7 @@ class MainWindow(QMainWindow):
             try:
                 t.stop()
             except (RuntimeError, AttributeError):
+                log.debug("AttributeError, RuntimeError — beklenen durum (sessizce yutuldu)", exc_info=True)
                 pass
         self._pdf_fetch_threads = []
         # Açık geliştirici araçlarını kapat (sayfalar yok edilmeden).
@@ -4022,37 +5177,43 @@ class MainWindow(QMainWindow):
                 t.close_devtools()
         # Bekleyen geçmiş yazımını diske boşalt.
         self._flush_history()
+        # Profili (çerezler, önbellek) kullanan başka pencere var mı? Varsa
+        # silme işlemleri yapılmaz: ikinci pencereyi ya da bir giriş
+        # açılır penceresini kapatmak tüm oturumları kapatıyordu.
+        profile_in_use = any(w is not self and w.shared_profile is self.shared_profile
+                             for w in _live_windows)
         # "Kapanışta temizle" ayarı işaretliyse çerezler + önbellek
         # (çalışırken) ve localStorage/IndexedDB/Session Storage
         # (kapanış sonrası, bir sonraki açılışta profil kurulmadan önce
         # silinmek üzere bayrak diskte saklanır — Qt bu depoları
         # çalışırken silmeye izin vermez).
-        if self.settings.current.get("clear_data_on_exit", False):
+        if (self.settings.current.get("clear_data_on_exit", False)
+                and not self.is_incognito and not profile_in_use):
             self.shared_profile.cookieStore().deleteAllCookies()
             try:
                 self.shared_profile.clearHttpCache()
             except AttributeError:
+                log.debug("AttributeError — beklenen durum (sessizce yutuldu)", exc_info=True)
                 pass
             try:
                 flag = os.path.join(gem_paths.config_path(""), "clear_storage_on_next_start")
                 from gem_browser.paths import atomic_write_text
                 atomic_write_text(flag, "1")
             except Exception:
+                log.exception("Exception — beklenmeyen hata (sessizce yutuldu)")
                 pass
-        if getattr(self, "tor_vpn", None) is not None and self.tor_vpn.is_active:
+        # Ortak VPN yöneticisi: bu pencerenin bağlantıları kesilir, Tor ise
+        # yalnız SON pencere kapanırken durdurulur. Proxy kaldırılmaz; kapanış
+        # sırasındaki son istekler de doğrudan çıkmasın.
+        for signal, slot in ((self.tor_vpn.status_changed, self._on_vpn_status_changed),
+                             (self.tor_vpn.error, self._on_vpn_error),
+                             (proxy_guard.settled, self._on_proxy_settled)):
+            try:
+                signal.disconnect(slot)
+            except TypeError:
+                log.debug("TypeError — beklenen durum (sessizce yutuldu)", exc_info=True)
+        if self.tor_vpn.is_active and not any(w is not self for w in _live_windows):
             self.tor_vpn.disconnect()
-            # Başka bir açık pencerede VPN hâlâ etkinse proxy'yi o pencere
-            # üzerinden yeniden uygula (bu pencerenin kapanışı diğer
-            # pencerenin VPN bağlantısını düşürmesin).
-            other_vpn_win = next(
-                (w for w in _live_windows
-                 if w is not self
-                 and getattr(w, "settings", None) is not None
-                 and w.settings.current.get("vpn_enabled", False)),
-                None,
-            )
-            if other_vpn_win is not None:
-                QTimer.singleShot(0, other_vpn_win._apply_vpn)
         if self._blocklist_thread is not None and self._blocklist_thread.isRunning():
             # Sadece "son pencere" koşulunda bekleniyordu; başka bir pencere
             # açıkken kapatılan pencere, çalışan thread'iyle birlikte yok
@@ -4065,6 +5226,18 @@ class MainWindow(QMainWindow):
         try:
             self.download_manager.shutdown()
         except (AttributeError, RuntimeError):
+            log.debug("AttributeError, RuntimeError — beklenen durum (sessizce yutuldu)", exc_info=True)
+            pass
+
+        # Favori simgesi indirici thread'leri de aynı nedenle sonlandırılır
+        # (bkz. favicons.FaviconLoader.shutdown). Pencere kapanırken bir
+        # favicon isteği sürüyorsa QThread qFatal'ı süreci düşürürdü.
+        try:
+            loader = getattr(self, "_favicon_loader", None)
+            if loader is not None:
+                loader.shutdown()
+        except (AttributeError, RuntimeError):
+            log.debug("AttributeError, RuntimeError — beklenen durum (sessizce yutuldu)", exc_info=True)
             pass
 
         # İndirme sinyali sahipliğini, aynı profili kullanan başka bir
@@ -4075,6 +5248,7 @@ class MainWindow(QMainWindow):
             try:
                 self.shared_profile.downloadRequested.disconnect(self.download_manager.handle_download)
             except TypeError:
+                log.debug("TypeError — beklenen durum (sessizce yutuldu)", exc_info=True)
                 pass
             if self.shared_profile in _download_connected_profiles:
                 _download_connected_profiles.remove(self.shared_profile)
@@ -4117,9 +5291,14 @@ class MainWindow(QMainWindow):
                 try:
                     self.shared_profile.setUrlRequestInterceptor(None)
                 except (RuntimeError, TypeError):
+                    log.debug("RuntimeError, TypeError — beklenen durum (sessizce yutuldu)", exc_info=True)
                     pass
 
-        if self.is_incognito: self.shared_profile.cookieStore().deleteAllCookies()
+        self._session_save_timer.stop()
+        self._shutdown_features()
+        if self.is_incognito:
+            if not profile_in_use:
+                self.shared_profile.cookieStore().deleteAllCookies()
         else:
             # OTURUM KAYDI: kriter "başka NORMAL pencere var mı" olmalı.
             # Önceden _active_windows'ta GİZLİ pencereler de sayılıyordu:
@@ -4129,6 +5308,8 @@ class MainWindow(QMainWindow):
             # geri yükle" hiç çıkmıyordu (sessiz veri kaybı).
             if not [w for w in _active_windows
                     if w is not self and not getattr(w, "is_incognito", False)]:
+                global _last_saved_session
+                _last_saved_session = None  # dosya aşağıda doğrudan yazılıyor
                 tab_urls = self._collect_session_tab_urls()
                 gem_session.save_session(tab_urls) if tab_urls else gem_session.clear_session()
 
@@ -4137,4 +5318,10 @@ class MainWindow(QMainWindow):
         # bırakıyordu (oturum kaydı atlanıyor, main.py ölü pencereyi seçiyor).
         while self in _active_windows: _active_windows.remove(self)
         while self in _live_windows: _live_windows.remove(self)
+        if not profile_in_use:
+            proxy_guard.forget_profile(self.shared_profile)
+        # Kapanan pencerenin sekmeleri kayıttan düşsün.
+        successor = next((w for w in _live_windows if not w.is_incognito), None)
+        if successor is not None:
+            successor._schedule_session_save()
         event.accept()

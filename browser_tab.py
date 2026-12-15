@@ -8,15 +8,25 @@ from urllib.parse import unquote
 
 from PyQt6.QtWidgets import QWidget, QVBoxLayout, QLabel, QHBoxLayout, QPushButton, QLineEdit, QDialog, QGraphicsDropShadowEffect, QApplication, QMenu
 from PyQt6.QtWebEngineWidgets import QWebEngineView
-from PyQt6.QtWebEngineCore import QWebEnginePage, QWebEngineScript, QWebEngineSettings
+from PyQt6.QtWebEngineCore import (
+    QWebEngineCertificateError, QWebEngineLoadingInfo, QWebEnginePage,
+    QWebEngineScript, QWebEngineSettings,
+)
 from PyQt6.QtCore import QUrl, pyqtSignal, Qt, QTimer, QEvent, QThread
 from PyQt6.QtGui import QIcon, QPixmap, QColor, QImage, QGuiApplication
 
+from gem_browser.i18n import t as _t  # noqa: E402
 from gem_browser.permissions import PermissionPopup
+from gem_browser import icons as gem_icons
 from gem_browser import theme as gem_theme
 from gem_browser import pdf_viewer
 from gem_browser import internal_pages as gem_internal_pages
+from gem_browser.internal_actions import _INTERNAL_PAGE_ACTIONS
 from gem_browser import downloads as gem_downloads
+from gem_browser import screen_share as gem_screen_share
+from gem_browser.proxy_guard import vpn_proxy_active
+
+from gem_browser.paths import log  # noqa: E402
 
 # Web/iç şemalar: bunlar tarayıcı içinde işlenir. Bu listede OLMAYAN bir
 # şema (spotify://, mailto:, tg://, zoommtg:// vb.) harici protokoldür ve
@@ -43,23 +53,44 @@ _GEM_ACTIONS = frozenset({
     "request_add_bookmark",
     "request_remove_bookmark",
     "request_edit_bookmark",
-    # gem:// iç sayfaları
-    "cancel",
-    # gem://settings
-    "save_settings", "pick_background", "clear_data", "set_default_browser",
-    # gem://downloads
-    "toggle_download", "cancel_download", "open_path", "show_in_folder",
-    "clear_downloads",
-    # gem://history
-    "open_url", "clear_history",
-    # gem://passwords
-    "unlock_vault", "add_password", "delete_password", "reveal_password",
-    "change_password", "import_passwords_csv", "export_passwords_csv",
-})
+    "reorder_bookmarks",
+    "open_accent_settings",
+    "omnibox_handoff",
+}) | _INTERNAL_PAGE_ACTIONS
+
+
+_TRUSTED_ROOTS_CACHE = None
+
+
+def _trusted_temp_roots():
+    """Güvenilir geçici dizinlerin ÇÖZÜLMÜŞ listesi (önbellekli).
+
+    `_is_trusted_temp_file_url` HER sayfa gezinmesinde ve HER konsol
+    mesajında çağrılır. Bu yüzden burada os.path.realpath() her seferinde
+    yeniden çalıştırılırsa (iki modül için iki kez) çağrı başına iki
+    bileşenlik readlink/lstat zinciri oluşuyor: ölçümde 2.7µs -> 15.5µs,
+    yani 5.8 kat. Mutlak yollar çalışma boyunca değişmediğinden bir kez
+    çözüp saklamak güvenli: dizinleri silen tek şey uygulamanın kendi
+    atexit temizliğidir (bkz. pdf_viewer._purge_temp_dir) ve o da çıkışta
+    çalışır."""
+    global _TRUSTED_ROOTS_CACHE
+    if _TRUSTED_ROOTS_CACHE is None:
+        from gem_browser import new_tab as _nt, pdf_viewer as _pv
+        roots = []
+        for provider in (_nt, _pv):
+            getter = getattr(provider, "_temp_dir", None)
+            if callable(getter):
+                try:
+                    roots.append(os.path.realpath(getter()))
+                except Exception:
+                    log.exception("Exception — beklenmeyen hata (sessizce yutuldu)")
+                    pass
+        _TRUSTED_ROOTS_CACHE = tuple(dict.fromkeys(roots))
+    return _TRUSTED_ROOTS_CACHE
 
 
 def _is_trusted_temp_file_url(url_str: str) -> bool:
-    """Verilen URL, sistem geçici dizininde (tempfile.gettempdir()) bizim
+    """Verilen URL, bu kullanıcıya ait özel geçici dizinlerde bizim
     ürettiğimiz yeni sekme veya PDF görüntüleyici dosyalarından biri mi?
 
     DİKKAT: bu dosya adlarına dayalı güven, dosyanın İÇERİĞİNİ doğrulamaz.
@@ -69,41 +100,55 @@ def _is_trusted_temp_file_url(url_str: str) -> bool:
     (/tmp, 1777) BİLEREK kabul EDİLMEZ — oraya yazılmış
     "gem_browser_new_tab_evil.html" adlı bir dosya, gem// yönlendirmesi
     olmadan tam yetki kazanırdı. Yalnızca new_tab._temp_dir() ve
-    pdf_viewer._temp_dir() gibi 0700'lik özel dizinler tanınır; her iki
-    üretici de dosyayı yazmadan ÖNCE bu dizinleri oluşturur."""
+    pdf_viewer._temp_dir() gibi 0700'lik özel dizinler tanınır."""
     if not url_str:
         return False
-    try:
-        u = QUrl(url_str)
-    except Exception:
+    # QUrl kurmak bu fonksiyonun maliyetinin büyük kısmıdır ve bu fonksiyon
+    # HER konsol/görüntü olayında çağrılır. Şemayı elle ayrıştırıyoruz:
+    #   file:[// otorite][/yol]
+    # RFC 3986'ya göre şema büyük/küçük harf duyarsızdır, bu yüzden
+    # karşılaştırma lower() ile yapılır (QUrl da öyle davranıyordu).
+    if url_str[:5].lower() != "file:":
         return False
-    if u.scheme().lower() != "file":
+    rest = url_str[5:]
+    # Otorite (file://sunucu/paylasim) KESİNLİKLE kabul edilmez; yalnız
+    # boş ya da "localhost" olabilir. Aksi halde uzak bir konuk "file://"
+    # kaynağı gibi görünüp gemaction kanalına erişirdi.
+    if rest[:2] == "//":
+        rest = rest[2:]
+        slash = rest.find("/")
+        if slash < 0:
+            return False                     # "file://host" -> yol yok
+        host = rest[:slash]
+        if host.lower() not in ("", "localhost"):
+            return False
+        rest = rest[slash:]
+    # Sorgu/çapa bizim dosya adlarımızda olamaz; tutarlılık için atılır.
+    for sep in ("?", "#"):
+        q = rest.find(sep)
+        if q >= 0:
+            rest = rest[:q]
+    if not rest:
         return False
     try:
-        local_raw = u.toLocalFile() or unquote(u.path())
-        path = os.path.realpath(local_raw)
+        path = os.path.realpath(unquote(rest))
     except Exception:
+        # Bu try/except BİLEREK var: girdi tamamen keyfi (sayfa, dosya
+        # yöneticisi, bağlantı) ve %00 gibi bozuk karakterler
+        # os.path.realpath'i ValueError ile patlatıyor. Güvenilmeyen
+        # sayfa False döndürmek zorunda; bu bir hata DEĞİLDİR. Günlükte
+        # DEBUG seviyesinde görünür (varsayılan INFO'da sessiz), çünkü
+        # her gezinmede birden çok kez tetiklenebiliyor.
+        log.debug("geçersiz yerel yol (güvenilmeyen sayfa olarak reddedildi)",
+                  exc_info=True)
         return False
 
-    from gem_browser import new_tab as _nt, pdf_viewer as _pv
-    allowed_roots = []
-    for provider in (_nt, _pv):
-        getter = getattr(provider, "_temp_dir", None)
-        if callable(getter):
-            try:
-                allowed_roots.append(os.path.realpath(getter()))
-            except Exception:
-                pass
-
-    inside = False
-    for root in allowed_roots:
+    for root in _trusted_temp_roots():
         if path == root or path.startswith(root + os.sep):
-            inside = True
-            break
-    if not inside:
-        return False
-    name = os.path.basename(path)
-    return name.startswith("gem_browser_new_tab") or name.startswith("gem_pdf_viewer_")
+            name = os.path.basename(path)
+            return (name.startswith("gem_browser_new_tab")
+                    or name.startswith("gem_pdf_viewer_"))
+    return False
 
 
 def _is_trusted_gem_source(source_id: str) -> bool:
@@ -121,6 +166,7 @@ def _is_trusted_gem_source(source_id: str) -> bool:
     try:
         u = QUrl(source_id)
     except Exception:
+        log.exception("Exception — beklenmeyen hata (sessizce yutuldu)")
         return False
     scheme = u.scheme().lower()
     if scheme == gem_internal_pages.SCHEME:
@@ -280,6 +326,10 @@ _CTX_PROBE_JS = """
     editable: editable,
     loading: document.readyState !== 'complete',
     selected: selected.length > 200000 ? selected.slice(0, 200000) : selected,
+    // Sayfa kendi sağ tık menüsünü çiziyorsa (yeni sekme sayfası)
+    // QMenu kurulmaz. JS'teki preventDefault() tek başına YETMEZ: Qt
+    // olayı event()'de yakalayıp kendi menüsünü koşulsuz kuruyor.
+    ownMenu: !!window.__gemOwnContextMenu,
   });
 })()
 """
@@ -338,6 +388,7 @@ class _CtxFetchThread(QThread):
         try:
             data, mime = gem_downloads.fetch_url_bytes(self._url, self._referer)
         except Exception as exc:
+            log.exception("Exception — beklenmeyen hata (sessizce yutuldu)")
             self.done_fail.emit(self._url, str(exc) or exc.__class__.__name__)
             return
         self.done_bytes.emit(data, mime, self._url)
@@ -361,7 +412,47 @@ def _safe_load(view, url):
             url = QUrl(url)
         view.load(url)
     except (RuntimeError, TypeError):
+        log.debug("RuntimeError, TypeError — beklenen durum (sessizce yutuldu)", exc_info=True)
         pass
+
+
+# ---------------------------------------------------------------------------
+# HTTPS-Only yardımcıları (gem://settings > "HTTPS önceliği")
+# ---------------------------------------------------------------------------
+
+def _to_https(url: QUrl) -> str:
+    """http:// adresinin https:// karşılığı (port, yol, sorgu, çapa korunur)."""
+    text = url.toString()
+    if not text.lower().startswith("http://"):
+        return ""
+    return "https://" + text[len("http://"):]
+
+
+def _is_https_upgrade_exempt(url: QUrl) -> bool:
+        """Bu adres yerel/özel ağ mı? (bekçi ve HTTPS yükseltmesi için)"""
+        return _is_local_or_private_target(url)
+
+
+def _is_local_or_private_target(url: QUrl) -> bool:
+    """Verilen URL'nin sunucusu yerel mi (localhost / özel ağ / boş)?"""
+    from gem_browser import router as gem_router
+    try:
+        host = (url.host() or "").lower()
+    except Exception:
+        log.exception("Exception — beklenmeyen hata (sessizce yutuldu)")
+        return True
+    if not host:
+        return True
+    if host == "localhost" or host.endswith(".localhost") or host.endswith(".local"):
+        return True
+    try:
+        candidate = host + (":%d" % url.port() if url.port() > 0 else "")
+        if gem_router._is_local_or_private_target(candidate):
+            return True
+    except Exception:
+        log.exception("Exception — beklenmeyen hata (sessizce yutuldu)")
+        pass
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -436,6 +527,17 @@ _PW_CAPTURE_JS = r"""
 """
 
 
+def _cert_overrides(profile) -> set:
+    """Profilde geçersiz sertifikaya rağmen izin verilen "host:port" kümesi.
+
+    Profil bazlıdır çünkü Chromium da kararı profil boyunca hatırlar: aynı
+    site başka bir sekmede SORULMADAN açılır ve orada da uyarılmalıdır."""
+    hosts = getattr(profile, "_gem_cert_overrides", None)
+    if hosts is None:
+        hosts = profile._gem_cert_overrides = set()
+    return hosts
+
+
 class CustomWebPage(QWebEnginePage):
     def __init__(self, profile, parent=None, action_callback=None, new_page_callback=None,
                  pdf_open_callback=None, pw_capture_callback=None, lang="tr"):
@@ -448,12 +550,65 @@ class CustomWebPage(QWebEnginePage):
         self.pw_capture_callback = pw_capture_callback
         self._pw_nonce = secrets.token_hex(12)
         self._install_pw_capture_script()
+        if gem_screen_share.uses_portal():
+            self._install_screen_share_script()
         self.action_callback = action_callback
         self.new_page_callback = new_page_callback
         self.pdf_open_callback = pdf_open_callback
         # PyQt6'da QWebEnginePage.view() yok; kurucu parent'ı görünüm olarak
         # saklarız (PDF görüntüleyiciye yönlendirmede kullanılır).
         self._gem_view = parent
+        # HTTPS-Only (gem://settings > Gizlilik > "HTTPS önceliği").
+        # Adres çubuğundan GELEN http:// adresleri burada https:// ile
+        # yeniden yüklenir; bağlantı/başka kaynaklardan gelenler de aynı
+        # noktadan geçer, böylece "yalnız adres çubuğu" gibi tutarsız bir
+        # davranış oluşmaz.
+        self.https_only = False
+        # Geri düşüşe (http'ye) izin verilen adresler. Yükseltilmiş bir
+        # https isteği başarısız olup kullanıcı http'ye döndüğünde aynı adres
+        # YENİDEN yükseltilirse sonsuz döngü olur; bu küme onu keser.
+        self._http_fallback_urls = set()
+        # https adresi -> yükseltmeden önceki http adresi. Yükseltilen
+        # istek BAŞARISIZ olursa BrowserTab bu eşlemeden özgün adresi
+        # bulup http'ye geri döner ve kullanıcıya uyarı gösterir.
+        self._https_upgrades = {}
+        # Yükseltilen adres -> üst katmanın "şu adres https ile açılamadı"
+        # uyarısı göstermesi için geri çağrılabilir (window.py).
+        self.https_upgrade_failed = None
+        # Ağ yokken hızlı hata (beyaz ekran kısaltma). VPN/Tor açıkken
+        # ÜST KATMAN kapatır: ad çözümlemesi proxy'de yapılır.
+        self.nav_watch_enabled = True
+        # Üst katmanın "ana çerçeve gezinmesi başladı" bildirimi
+        self.navigation_started_callback = None
+        # Geçersiz sertifika: PyQt6'da certificateError bir SİNYALDİR (Qt5'teki
+        # gibi ezilebilir sanal metot değil); bağlanmazsa hiç çağrılmaz.
+        self._cert_card = None
+        # Kart açılınca sekme "ağ yok" bekçisini durdursun diye çağrılır.
+        self.certificate_prompt_callback = None
+        self.certificateError.connect(self._on_certificate_error)
+
+    def take_https_upgrade(self, failed_url: str) -> str:
+        """Başarısız bir https adresi, bir yükseltmenin sonucu mu?
+
+        Öyleyse yükseltmeden önceki http adresini döndürür.
+
+        KAYIT SİLİNMEZ (pop yok): Chromium aynı gezinme için
+        loadFinished(False) sinyalini birden fazla kez yayınlayabiliyor. Kayıt ilk
+        çağrıda silinseydi ikinci çağrı "bu bizim yükseltmemiz değil"
+        sanıp hata sayfasını açardı (kullanıcı geri düşüşten sonra
+        hata ekranıyla karşılaşıyordu). Sözlük 64 girdide sınırlıdır.
+        """
+        try:
+            return self._https_upgrades.get(failed_url, "")
+        except Exception:
+            log.exception("Exception — beklenmeyen hata (sessizce yutuldu)")
+            return ""
+
+    def allow_http_for(self, url_str: str) -> None:
+        """Bu http adresi bir kez daha yükseltilmesin (geri dönüş için)."""
+        self._http_fallback_urls.add(url_str)
+        if len(self._http_fallback_urls) > 64:
+            self._http_fallback_urls.clear()
 
     def _from_internal_page(self) -> bool:
         """Bu sayfa, uygulamanın kendi ürettiği geçici bir sayfa mı
@@ -466,6 +621,7 @@ class CustomWebPage(QWebEnginePage):
         try:
             current = self.url().toString()
         except RuntimeError:
+            log.debug("RuntimeError — beklenen durum (sessizce yutuldu)", exc_info=True)
             return False  # sayfa nesnesi silinmiş
         return _is_trusted_gem_source(current)
 
@@ -479,6 +635,9 @@ class CustomWebPage(QWebEnginePage):
         # ya da oturum geri yüklemeden gelen gezinmeler de bu yolu kullanır.
         if isMainFrame:
             BrowserTab._apply_internal_page_settings(self, url_str)
+            if self._cert_card is not None:
+                # Kullanıcı kartı yanıtlamadan başka yere gitti.
+                QTimer.singleShot(0, self.dismiss_certificate_card)
         if url.scheme().lower() == 'gemaction':
             # İki koşul birden zorunlu:
             #  * isMainFrame — alt çerçeveler kanalı TETİKLEYEMEZ.
@@ -508,6 +667,32 @@ class CustomWebPage(QWebEnginePage):
         # gezinmesiyse işletim sistemi işleyicisine devret ve tarayıcıda
         # gezinme olarak değerlendirme (False → boş sayfa/stuck olmaz).
         scheme = url.scheme().lower()
+        # HTTPS-Only: ana çerçevedeki http:// gezinmesini https:// ile
+        # yeniden dene. Chromium'un kendi HTTPS-First modundan farklı olarak
+        # bu, KULLANICI ADRESİ GÖRMEDEN yapılır (adres çubuğu https olarak
+        # güncellenir) — kullanıcı şifreli olmayan bağlantıya düşmediğinden
+        # güvenlik kazanımı korunur.
+        if isMainFrame:
+            cb = self.navigation_started_callback
+            if callable(cb):
+                try:
+                    cb(url_str)
+                except Exception:
+                    log.exception("Exception — beklenmeyen hata (sessizce yutuldu)")
+                    pass
+        if isMainFrame and scheme == "http" and self.https_only \
+                and url_str not in self._http_fallback_urls:
+            upgraded = _to_https(url)
+            if upgraded and not _is_https_upgrade_exempt(url):
+                view = self._gem_view
+                if view is None:
+                    return False
+                self.allow_http_for(url_str)
+                if len(self._https_upgrades) > 64:
+                    self._https_upgrades.clear()
+                self._https_upgrades[upgraded] = url_str
+                QTimer.singleShot(0, lambda v=view, t=upgraded: _safe_load(v, t))
+                return False
         if isMainFrame and scheme and scheme not in _WEB_SCHEMES:
             # Yalnızca kullanıcı eyleminde (tıklama/adres yazma) harici
             # işleyiciye devredilir; sitenin kendiliğinden yönlendirdiği
@@ -531,6 +716,7 @@ class CustomWebPage(QWebEnginePage):
             try:
                 target = pdf_viewer.build_viewer_url(url_str)
             except pdf_viewer.PdfViewerUnavailable:
+                log.exception("Exception — beklenmeyen hata (sessizce yutuldu)")
                 target = ""  # görüntüleyici yok: normal akışa düş
             if target:
                 view = self._gem_view
@@ -542,27 +728,46 @@ class CustomWebPage(QWebEnginePage):
                     return False
         return super().acceptNavigationRequest(url, type, isMainFrame)
 
+    def _host_window(self):
+        """Kartların yerleşeceği ana pencere (yoksa None).
+
+        QWebEnginePage'in window() metodu YOKTUR; pencereye görünümün
+        sekmesi üzerinden ulaşılır. Doğrudan view.window() yerine sekme
+        tercih edilir: video tam ekrandayken view kendi başına üst düzey
+        penceredir ve adres çubuğu taşımaz."""
+        view = self._gem_view
+        if view is None:
+            return None
+        try:
+            tab = getattr(view, "_browser_tab", None)
+            win = (tab if tab is not None else view).window()
+        except RuntimeError:
+            log.debug("RuntimeError — beklenen durum (sessizce yutuldu)", exc_info=True)
+            return None
+        return win if hasattr(win, "url_bar") else None
+
     def _confirm_external_open(self, url: QUrl):
         """Harici şema için Chrome tarzı onay kartı (sol üst, non-bloklayan);
         'Aç' denirse işletim sistemi işleyicisine devredilir."""
-        from gem_browser.modern_popup import OverlayPopup, _popup_theme, _popup_accent
+        from gem_browser.modern_popup import show_modern_action
         from gem_browser.window import _launch_external
         try:
-            win = self.window()
+            win = self._host_window()
+            if win is None:
+                return
             scheme = url.scheme().lower()
             host = url.host() or url.toString()[:60]
-            card = OverlayPopup(
+            show_modern_action(
                 win,
                 'Harici uygulama açılsın mı?' if self.lang == 'tr' else 'Open external app?',
-                (f"Bu bağlantı '{scheme}://' uygulamasını açmak istiyor:\n{host}")
+                (f"Bu bağlantı '{scheme}:' uygulamasını açmak istiyor:\n{host}")
                 if self.lang == 'tr' else
-                (f"This link wants to open the '{scheme}://' handler:\n{host}"),
+                (f"This link wants to open the '{scheme}:' handler:\n{host}"),
                 [('Vazgeç', 'secondary'), ('Aç', 'primary')],
-                icon_glyph='🌐', theme=_popup_theme(win), accent=_popup_accent(win))
-            card.completed.connect(lambda role, u=QUrl(url): _launch_external(u) if role == 'primary' else None)
-            card.show_at(getattr(win, 'url_bar', None))
-            card.raise_()
+                icon_glyph='🌐',
+                on_role=lambda role, u=QUrl(url): _launch_external(u) if role == 'primary' else None)
         except Exception:
+            log.exception("Exception — beklenmeyen hata (sessizce yutuldu)")
             pass
 
     def _install_pw_capture_script(self):
@@ -574,6 +779,25 @@ class CustomWebPage(QWebEnginePage):
         script.setSourceCode(_PW_CAPTURE_JS.replace("__NONCE__", self._pw_nonce))
         self.scripts().insert(script)
 
+    def _install_screen_share_script(self):
+        script = QWebEngineScript()
+        script.setName("gem_screen_share")
+        script.setWorldId(QWebEngineScript.ScriptWorldId.MainWorld)
+        script.setInjectionPoint(QWebEngineScript.InjectionPoint.DocumentCreation)
+        script.setRunsOnSubFrames(True)
+        script.setSourceCode(gem_screen_share.PORTAL_JS)
+        self.scripts().insert(script)
+
+    def javaScriptPrompt(self, origin, message, default):
+        if message != gem_screen_share.PROMPT_PREFIX or not gem_screen_share.uses_portal():
+            return super().javaScriptPrompt(origin, message, default)
+        view = self._gem_view
+        # Arka plandaki sekme kullanıcının önüne soru çıkaramasın.
+        if view is None or not view.isVisible():
+            return False, ""
+        source = gem_screen_share.ask_desktop(self)
+        return bool(source), source
+
     def _handle_pw_message(self, b64: str):
         try:
             data = json.loads(base64.b64decode(b64, validate=True).decode("utf-8"))
@@ -583,60 +807,97 @@ class CustomWebPage(QWebEnginePage):
             if not pwd or len(pwd) > 1024 or len(user) > 512:
                 return
         except (ValueError, TypeError, AttributeError):
+            log.debug("AttributeError, TypeError, ValueError — beklenen durum (sessizce yutuldu)", exc_info=True)
             return
         if self.pw_capture_callback is not None:
             self.pw_capture_callback(self.url().toString(), user, pwd)
 
-    def certificateError(self, error):
+    @staticmethod
+    def _cert_host_key(url: QUrl) -> str:
+        return "%s:%d" % ((url.host() or "").lower(), url.port(443))
+
+    def has_certificate_override(self, url: QUrl) -> bool:
+        """Bu adres, geçersiz sertifikasına rağmen mi açıldı?"""
+        return (url.scheme().lower() == "https"
+                and self._cert_host_key(url) in _cert_overrides(self.profile()))
+
+    def _on_certificate_error(self, error):
         """Geçersiz sertifika: üzerine yazılabilirse KULLANICIYA SORULUR
-        (Chrome tarzı uyarı overlay'i, adres çubuğu altında). Karar
-        verileana kadar gezinme defer() ile bekletilir. Yazılamayan
-        sertifikalar Qt varsayılanı gibi reddedilir."""
+        (Chrome tarzı uyarı kartı, adres çubuğu altında). Karar verilene
+        kadar gezinme defer() ile bekletilir. Yazılamayan sertifikalar ve
+        alt kaynaklar (görsel, betik, çerçeve) sorulmadan reddedilir."""
         try:
-            if not error.isOverridable():
-                return False
+            # Sinyalle gelen nesne yuva bitince geçersizleşir; karar sonra
+            # verileceği için kopyası alınır (iç durumu paylaşır).
+            error = QWebEngineCertificateError(error)
+            if not error.isOverridable() or not error.isMainFrame():
+                error.rejectCertificate()
+                return
+            # HTTPS önceliğinin yükselttiği adres: kullanıcı zaten http
+            # istemişti. Reddedilirse mevcut "http'ye dön ve uyar" akışı çalışır.
+            if self.take_https_upgrade(error.url().toString()):
+                error.rejectCertificate()
+                return
             error.defer()
-            QTimer.singleShot(0, lambda: self._ask_certificate_override(error))
-            return True
         except Exception:
-            return False
+            log.exception("sertifika hatası işlenemedi; bağlantı reddediliyor")
+            error.rejectCertificate()
+            return
+        callback = self.certificate_prompt_callback
+        if callable(callback):
+            callback()
+        QTimer.singleShot(0, lambda: self._ask_certificate_override(error))
+
+    def dismiss_certificate_card(self):
+        """Bekleyen sertifika kartını reddederek kapatır (sekme kapandı,
+        uyutuldu ya da başka bir sayfaya gidildi)."""
+        card, self._cert_card = self._cert_card, None
+        if card is not None:
+            try:
+                card.complete("dismissed")
+            except RuntimeError:
+                log.debug("RuntimeError — beklenen durum (sessizce yutuldu)", exc_info=True)
 
     def _ask_certificate_override(self, error):
-        from gem_browser.modern_popup import OverlayPopup, _popup_theme, _popup_accent
-        lang = getattr(self, "lang", "tr")
-        # Bu metot QTimer.singleShot içinden, yani C++ tarafından çağrılan
-        # bir bağlamdan geliyor: buradaki beklenmedik bir hata (silinmiş
-        # pencere, alınmamış QObject…) gezinmeyi yarıda bırakıp süreci
-        # düşürüyordu. defer() zaten çağrıldığı için HATA YOLUNDA DA
-        # mutlaka rejectCertificate() ile kapatılmalı.
+        from gem_browser.modern_popup import show_modern_action
+        lang = self.lang
+        # defer() çağrıldığı için HER yol accept ya da reject ile bitmeli;
+        # aksi halde gezinme sonsuza dek askıda kalır.
         try:
-            win = self.window()
+            self.dismiss_certificate_card()
+            win = self._host_window()
             if win is None:
                 error.rejectCertificate()
                 return
-            desc = error.errorDescription() or "bilinmeyen hata"
-            host = error.url().host() if hasattr(error, 'url') else ''
-            card = OverlayPopup(
+            url = error.url()
+            host = url.host()
+            desc = error.description()
+
+            def decide(role):
+                self._cert_card = None
+                if role == "danger":
+                    _cert_overrides(self.profile()).add(self._cert_host_key(url))
+                    error.acceptCertificate()
+                else:
+                    error.rejectCertificate()
+
+            self._cert_card = show_modern_action(
                 win,
                 'Güvenlik riski: sertifika geçersiz' if lang == 'tr' else 'Security risk: invalid certificate',
                 (f"{host} geçersiz bir güvenlik sertifikası kullanıyor:\n{desc}\n\n"
-                 "Bağlanırsanız şifreleriniz ve kişisel verileriniz expose "
-                 "edilebilir. Yine de devam edilsin mi?")
+                 "Bağlanırsanız şifreleriniz ve kişisel verileriniz açığa "
+                 "çıkabilir. Yine de devam edilsin mi?")
                 if lang == 'tr' else
                 (f"{host} uses an invalid security certificate:\n{desc}\n\n"
                  "Proceeding may expose your passwords and personal data. "
                  "Continue anyway?"),
                 [('Güvenli Kal' if lang == 'tr' else 'Back to safety', 'secondary'),
                  ('Yine de Devam Et' if lang == 'tr' else 'Proceed anyway', 'danger')],
-                icon_glyph='⚠️', theme=_popup_theme(win), accent=_popup_accent(win))
-            card.completed.connect(lambda role: error.acceptCertificate() if role in ('primary', 'danger') else error.rejectCertificate())
-            card.show_at(getattr(win, 'url_bar', None))
-            card.raise_()
+                icon_glyph='⚠️',
+                on_role=decide)
         except Exception:
-            try:
-                error.rejectCertificate()
-            except Exception:
-                pass
+            log.exception("sertifika uyarısı gösterilemedi; bağlantı reddediliyor")
+            error.rejectCertificate()
 
     def javaScriptConsoleMessage(self, level, message, line_number, source_id):
         # Parola yakalama kanalı: yalnızca yalıtılmış-dünya betiğimizden
@@ -658,7 +919,13 @@ class CustomWebPage(QWebEnginePage):
         # kendi URL'idir, dolayısıyla https://herhangi.com/?q=gem_browser_new_tab
         # gibi bir adres bu kanala erişip favori diyaloğu spam'leyebilirdi.
         # Artık kaynak SADECE sistem geçici dizinimizdeki kendi dosyamız olabilir.
-        if _is_trusted_gem_source(source_id) and message.startswith("gemaction:"):
+        # SIRA ÖNEMLİ: message.startswith() bir dizi karşılaştırması (~0.1 µs)
+        # iken _is_trusted_gem_source() QUrl kurup yol çözümlemesi yapar.
+        # Her konsol mesajı bu satıra geldiği için (sayfa başına yüzlerce
+        # mesaj) pahalı kontrolü ÖNCE çalıştırmak boş işti. Güvenlik sonucu
+        # DEĞİŞMEZ: her iki koşul da sağlanmadan eylem çalıştırılmaz, sadece
+        # hangisinin önce başarısız olduğu değişir.
+        if message.startswith("gemaction:") and _is_trusted_gem_source(source_id):
             rest = message[len("gemaction:"):].strip()
             # Biçim: "eylem_adi" ya da "eylem_adi <encodeURIComponent'li veri>".
             # Veri QUrl'e ?url= sorgusu olarak eklenir (boşluk/QUrl geçersizliği
@@ -770,9 +1037,11 @@ class ZoomableWebView(QWebEngineView):
         # view koordinatı ile sayfa CSS pikseli arasındaki tek ölçek faktörü
         # zoom'dur; sayfa kaydırma zaten viewport'a görelidir.
         pos = event.pos()
+        self._ctx_menu_pos = pos
         try:
             zoom = float(self.zoomFactor() or 1.0)
         except (RuntimeError, TypeError, ValueError):
+            log.debug("RuntimeError, TypeError, ValueError — beklenen durum (sessizce yutuldu)", exc_info=True)
             zoom = 1.0
         if zoom <= 0:
             zoom = 1.0
@@ -787,6 +1056,7 @@ class ZoomableWebView(QWebEngineView):
         try:
             page.runJavaScript(js, done)
         except RuntimeError:
+            log.debug("RuntimeError — beklenen durum (sessizce yutuldu)", exc_info=True)
             self._ctx_menu_unlock()  # kilit asla takılı kalmasın
             return
 
@@ -794,6 +1064,7 @@ class ZoomableWebView(QWebEngineView):
         try:
             info = json.loads(raw) if isinstance(raw, str) and raw else {}
         except (ValueError, TypeError):
+            log.debug("TypeError, ValueError — beklenen durum (sessizce yutuldu)", exc_info=True)
             info = {}
         if not isinstance(info, dict):
             info = {}
@@ -819,6 +1090,7 @@ class ZoomableWebView(QWebEngineView):
             try:
                 menu.popup(global_pos)
             except RuntimeError:
+                log.debug("RuntimeError — beklenen durum (sessizce yutuldu)", exc_info=True)
                 self._ctx_menu_unlock()
 
         QTimer.singleShot(0, show)
@@ -835,6 +1107,7 @@ class ZoomableWebView(QWebEngineView):
         try:
             self.page().runJavaScript(code)
         except RuntimeError:
+            log.debug("RuntimeError — beklenen durum (sessizce yutuldu)", exc_info=True)
             pass
 
     def _copy_text(self, text):
@@ -873,6 +1146,7 @@ class ZoomableWebView(QWebEngineView):
             try:
                 entry[0](data, mime, src)
             except RuntimeError:
+                log.debug("RuntimeError — beklenen durum (sessizce yutuldu)", exc_info=True)
                 pass  # view/sekme kapanmış
 
     def _ctx_fetch_fail(self, src, message):
@@ -881,6 +1155,7 @@ class ZoomableWebView(QWebEngineView):
             try:
                 entry[1](message)
             except RuntimeError:
+                log.debug("RuntimeError — beklenen durum (sessizce yutuldu)", exc_info=True)
                 pass
 
     def _ctx_fetch_cleanup(self):
@@ -891,6 +1166,7 @@ class ZoomableWebView(QWebEngineView):
         try:
             self._ctx_threads.remove(thread)
         except ValueError:
+            log.debug("ValueError — beklenen durum (sessizce yutuldu)", exc_info=True)
             pass
         gem_downloads.safe_delete_thread(thread)
 
@@ -905,9 +1181,10 @@ class ZoomableWebView(QWebEngineView):
                 parent,
                 ("Görsel işlemi tamamlanamadı: %s" % message) if lang == "tr"
                 else ("Image operation failed: %s" % message),
-                title=("Görsel" if lang == "tr" else "Image"), lang=lang,
+                title=(_t("browser_tab.image", lang)), lang=lang,
                 warning=True)
         except Exception:
+            log.exception("Exception — beklenmeyen hata (sessizce yutuldu)")
             pass
 
     def _copy_image(self, url):
@@ -937,10 +1214,45 @@ class ZoomableWebView(QWebEngineView):
         manager.start_url_download(url, gem_downloads.suggest_name(url, ""),
                                    self.url().toString())
 
+    def _add_spelling_actions(self, menu, lang):
+        """Yazım önerileri + denetimi aç/kapat."""
+        win = self._browser_tab.window() if self._browser_tab is not None else None
+        if not hasattr(win, "_toggle_spellcheck"):
+            return
+        if menu.actions():
+            menu.addSeparator()
+        enabled = win.settings.current["spellcheck_enabled"]
+        request = self.lastContextMenuRequest() if enabled else None
+        # İstek nesnesi ÖNCEKİ sağ tıktan kalmış olabilir: konum eşleşmeli.
+        if request is not None and request.misspelledWord() and (
+                request.position() - self._ctx_menu_pos).manhattanLength() <= 4:
+            suggestions = request.spellCheckerSuggestions()[:5]
+            for word in suggestions:
+                action = menu.addAction(word)
+                font = action.font()
+                font.setBold(True)
+                action.setFont(font)
+                action.triggered.connect(
+                    lambda _=False, w=word: self.page().replaceMisspelledWord(w))
+            if not suggestions:
+                menu.addAction(_t("spell.no_suggestions", lang)).setEnabled(False)
+            menu.addSeparator()
+        toggle = menu.addAction(_t("spell.title", lang))
+        toggle.setCheckable(True)
+        toggle.setChecked(enabled)
+        toggle.triggered.connect(lambda _=False: win._toggle_spellcheck())
+
     def _build_context_menu(self, info):
         tab = self._browser_tab
         page = self.page()
         if page is None:
+            return None
+        # Sayfa menüyü KENDİ çiziyor (yeni sekme: düzenle/sil). Bu durumda
+        # QMenu kurulmaz; aksi halde iki menü üst üste açılıyordu —
+        # tarayıcının standart menüsü (bağlantıyı kopyala, geri/ileri,
+        # yenile, sayfa kaynağını görüntüle…) bizim menümüzün üstüne
+        # biniyordu. `_popup_context_menu` bu None için kilidi açar.
+        if bool(info.get("ownMenu")):
             return None
         lang = getattr(tab, "lang", "tr") if tab is not None else "tr"
         menu = QMenu(self)
@@ -972,6 +1284,9 @@ class ZoomableWebView(QWebEngineView):
             act("save_link_as", lambda: self._download_url(link))
             menu.addSeparator()
             act("copy_link_address", lambda: self._copy_text(link))
+
+        if editable:
+            self._add_spelling_actions(menu, lang)
 
         if editable or selected:
             sep()
@@ -1028,6 +1343,17 @@ class BrowserTab(QWidget):
     pdf_open_requested = pyqtSignal(QUrl)
     # (muted, audible) — sekme ikonunu güncellemek için
     audio_state_changed = pyqtSignal(bool, bool)
+    # HTTPS-Only geri dönüşü: kullanıcı http'ye düşürüldü (şifresiz
+    # bağlantı). Üst katman uyarı kartı gösterir.
+    https_fallback = pyqtSignal(str)
+# Arka plan yoklama bitti: (hedef adres, hata kodu, ipucu).
+        # SİNYAL KULLANIMI ÖNEMLİ: QTimer.singleShot() bir OLMAYAN olay
+        # döngüsü olan iş parçacığında kurulan zamanlayıcıyı GEREKSİNİM
+        # sağlamaz (sinyal hiç tetiklenmez). Qt sinyal/yuva bağlantısı ise
+        # alıcının iş parçacığına otomatik kuyruklanır.
+    _failure_probed = pyqtSignal(str, str, str)
+    # Arka plan ad çözümlemesi bitti: (jeton, host, başarılı mı)
+    _dns_resolved = pyqtSignal(str, str, bool)
 
     def __init__(self, profile, initial_url: QUrl, parent=None, download_manager=None, lang="tr", new_page_callback=None):
         super().__init__(parent)
@@ -1038,6 +1364,9 @@ class BrowserTab(QWidget):
         self.new_page_callback = new_page_callback
         self.is_suspended = False
         self._active_permission_popups = []
+        # Seçicide onaylanan ekran paylaşımının kaynağı (tek kullanımlık).
+        self._approved_share_origin = ""
+        self._web_auth_prompt = None
         # QApplication.focusChanged bağlantısının kurulu olup olmadığı:
         # show_find_bar her çağrıldığında yeni bağlantı eklendiği için
         # (PyQt disconnect yalnız tek bağlantıyı söker) sayaç şart.
@@ -1050,6 +1379,35 @@ class BrowserTab(QWidget):
         self._devtools_win = None
         self._devtools_page = None
         self._devtools_view = None
+        # Hata sayfası için: bekleyen gösterim zamanlayıcısı (tek kez
+        # kurulur, her başarısızlıkta yeniden kullanılır) ve kullanıcının
+        # "Yeniden Yükle" ile döneceği adres.
+        self._error_timer = QTimer(self)
+        self._error_timer.setSingleShot(True)
+        self._error_timer.setInterval(400)
+        self._error_timer.timeout.connect(self._show_pending_error_page)
+        self._error_target = ""
+        # (url, code, hint) — yoklama sonucu sayfa yüklenmeden gelirse
+        # burada bekletilir (bkz. _flush_pending_failure_reason).
+        self._pending_error_detail = None
+        # Geri düşüşü ZATEN yapılmış https adresleri (tekrarı önler)
+        self._https_fallback_done = set()
+        # Hata sayfasının betikleri çalıştı mı? (yoklama sonucu ancak o
+        # zaman sayfaya yazılabilir)
+        self._error_page_ready = False
+        # Hangi adres için hata sayfası açıldı (aynı adres için tekrarı önler)
+        self._error_page_for = ""
+        self._error_page_kind = ""
+        # Ağ yokken beyaz ekranı kısaltan bekçi (bkz. _nav_watch_start)
+        self._nav_watch_token = ""
+        self._nav_watch_timer = QTimer(self)
+        self._nav_watch_timer.setSingleShot(True)
+        self._nav_watch_timer.timeout.connect(self._on_nav_watch_timeout)
+        self._dns_ok_time = {}
+        self._dns_resolved.connect(self._on_dns_resolved)
+        # host -> son yoklama zamanı (aynı host için tekrarlı DNS sorgusunu önler)
+        self._last_probe_host_time = {}
+        self._failure_probed.connect(self._apply_failure_reason)
         
         self.layout = QVBoxLayout(self)
         self.layout.setContentsMargins(0, 0, 0, 0)
@@ -1057,7 +1415,40 @@ class BrowserTab(QWidget):
         self._build_find_bar()
 
         self.suspend_widget = None
+        # Sayfa -> sekme sinyal bağlantıları. suspend()/cleanup() bunları
+        # KESİN koparır (bkz. _disconnect_page).
+        self._page_connections = []
         self._create_web_view()
+
+    def _disconnect_page(self):
+        """Sayfanın bu sekmeye (dolayısıyla pencereye) yayınladığı TÜM
+        bağlantıları kes ve listeyi temizle.
+
+        Neden şart: `deleteLater()` ertelenmiş bir silmedir; sayfa nesnesi
+        bir olay döngüsü turunun SONUNA kadar yaşamaya devam eder. O
+        turda, `suspend()` çalışmadan ÖNCE yayınlanmış ama kuyrukta
+        bekleyen loadStarted / loadProgress / titleChanged sinyalleri
+        TESLİM EDİLİR — üstelik `self.view` artık None olduğu için
+        bunları işleyen slot'lar AttributeError fırlatır. PyQt6, bir
+        slot'un içinde yakalanmamış Python istisnasını gördüğünde
+        `qFatal()` çağırır, yani süreç ANINDA çöker (ölçüldü: arka
+        plandaki bir sekme gezinme sırasında uyutulunca 6/6 koşu
+        SIGABRT ile düştü).
+
+        Koptuktan sonra gecikmeli yayınlanan sinyaller hedefi olmayan
+        bağlantılara düşer ve sessizce yok sayılır. Bu, "her slot'a
+        `if self.view is None` yaz" yaklaşımından güvenlidir: yeni
+        eklenen bir bağlantı korumayı kendiliğinden devralır."""
+        if getattr(self, "web_page", None) is not None:
+            self.web_page.dismiss_certificate_card()
+        for signal, slot in getattr(self, "_page_connections", []) or []:
+            try:
+                signal.disconnect(slot)
+            except (TypeError, RuntimeError):
+                # Zaten kopmuş ya da Python tarafındaki referans ölmüş.
+                log.debug("RuntimeError, TypeError — beklenen durum (sessizce yutuldu)", exc_info=True)
+                pass
+        self._page_connections = []
 
     def _build_find_bar(self):
         # ÖNEMLİ: find_bar bilerek self.layout'a EKLENMİYOR. Layout'a eklenen
@@ -1068,47 +1459,10 @@ class BrowserTab(QWidget):
         # _position_find_bar / resizeEvent).
         self.find_bar = QWidget(self)
         self.find_bar.setObjectName("findBar")
-        self.find_bar.setStyleSheet("""
-            QWidget#findBar {
-                background-color: rgba(30, 30, 30, 235);
-                border: 1px solid #3a3a3a;
-                border-radius: 10px;
-            }
-            QLineEdit {
-                background-color: transparent;
-                border: none;
-                color: #f2f2f2;
-                font-size: 13px;
-                font-family: 'Segoe UI', 'Ubuntu', sans-serif;
-                padding: 2px 2px;
-                margin: 0px;
-            }
-            QLabel#findCount {
-                color: #8a8a8a;
-                font-size: 12px;
-                padding: 0px 6px;
-                min-width: 34px;
-            }
-            QPushButton#findNavBtn, QPushButton#findCloseBtn {
-                background-color: transparent;
-                border: none;
-                color: #a8a8a8;
-                font-size: 12px;
-                border-radius: 6px;
-            }
-            QPushButton#findNavBtn:hover, QPushButton#findCloseBtn:hover {
-                background-color: #3c3c3c;
-                color: #ffffff;
-            }
-            QPushButton#findNavBtn:disabled {
-                color: #4a4a4a;
-            }
-        """)
-
         shadow = QGraphicsDropShadowEffect(self.find_bar)
         shadow.setBlurRadius(28)
         shadow.setOffset(0, 6)
-        shadow.setColor(QColor(0, 0, 0, 170))
+        shadow.setColor(QColor(0, 0, 0, 110))
         self.find_bar.setGraphicsEffect(shadow)
 
         find_layout = QHBoxLayout(self.find_bar)
@@ -1116,7 +1470,7 @@ class BrowserTab(QWidget):
         find_layout.setSpacing(2)
 
         self.find_input = QLineEdit()
-        self.find_input.setPlaceholderText("Sayfada ara..." if self.lang == "tr" else "Find in page...")
+        self.find_input.setPlaceholderText(_t("browser_tab.find_in_page", self.lang))
         self.find_input.setFixedWidth(170)
         self.find_input.textChanged.connect(self._do_find)
         self.find_input.returnPressed.connect(self._do_find_next)
@@ -1126,24 +1480,24 @@ class BrowserTab(QWidget):
         self.find_count_label.setObjectName("findCount")
         self.find_count_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
-        find_prev = QPushButton("\u2191")
+        find_prev = QPushButton()
         find_prev.setObjectName("findNavBtn")
         find_prev.setFixedSize(24, 24)
-        find_prev.setToolTip("Önceki" if self.lang == "tr" else "Previous")
+        find_prev.setToolTip(_t("browser_tab.previous", self.lang))
         find_prev.setCursor(Qt.CursorShape.PointingHandCursor)
         find_prev.clicked.connect(self._do_find_prev)
 
-        find_next = QPushButton("\u2193")
+        find_next = QPushButton()
         find_next.setObjectName("findNavBtn")
         find_next.setFixedSize(24, 24)
-        find_next.setToolTip("Sonraki" if self.lang == "tr" else "Next")
+        find_next.setToolTip(_t("browser_tab.next", self.lang))
         find_next.setCursor(Qt.CursorShape.PointingHandCursor)
         find_next.clicked.connect(self._do_find_next)
 
-        find_close = QPushButton("\u2715")
+        find_close = QPushButton()
         find_close.setObjectName("findCloseBtn")
         find_close.setFixedSize(24, 24)
-        find_close.setToolTip("Kapat" if self.lang == "tr" else "Close")
+        find_close.setToolTip(_t("browser_tab.close", self.lang))
         find_close.setCursor(Qt.CursorShape.PointingHandCursor)
         find_close.clicked.connect(self.hide_find_bar)
 
@@ -1153,8 +1507,43 @@ class BrowserTab(QWidget):
         find_layout.addWidget(find_next)
         find_layout.addWidget(find_close)
 
+        self._find_buttons = ((find_prev, "up"), (find_next, "down"), (find_close, "close"))
+        self._find_bar_pal = None
+        self._style_find_bar()
         self.find_bar.adjustSize()
         self.find_bar.hide()
+
+    def _style_find_bar(self):
+        """Temaya uyar (eskiden açık temada da koyu görünüyordu)."""
+        from gem_browser.styles import palette
+        settings = getattr(self.window(), "settings", None)
+        pal = palette((getattr(settings, "current", None) or {}).get("ui_theme", "dark"))
+        if getattr(self, "_find_bar_pal", None) is pal:
+            return
+        self._find_bar_pal = pal
+        self.find_bar.setStyleSheet(f"""
+            QWidget#findBar {{
+                background-color: {pal['raised']};
+                border: 1px solid {pal['border']};
+                border-radius: 10px;
+            }}
+            QLineEdit {{
+                background: transparent; border: none; color: {pal['text_strong']};
+                font-size: 13px; padding: 2px; margin: 0px;
+            }}
+            QLabel#findCount {{
+                background: transparent; color: {pal['text_muted']};
+                font-size: 12px; padding: 0px 6px; min-width: 34px;
+            }}
+            QPushButton#findNavBtn, QPushButton#findCloseBtn {{
+                background: transparent; border: none; border-radius: 6px; padding: 0px;
+            }}
+            QPushButton#findNavBtn:hover, QPushButton#findCloseBtn:hover {{
+                background-color: {pal['surface_hover']};
+            }}
+        """)
+        for button, name in getattr(self, "_find_buttons", ()):
+            button.setIcon(gem_icons.get_icon(name, pal["icon"], pal["icon_disabled"], size=14))
 
     def _position_find_bar(self):
         # Sağ üst köşeye, kenardan küçük bir boşluk bırakarak yerleştiriyoruz
@@ -1196,6 +1585,7 @@ class BrowserTab(QWidget):
             s.setAttribute(
                 QWebEngineSettings.WebAttribute.LocalContentCanAccessRemoteUrls, allow)
         except Exception:
+            log.exception("Exception — beklenmeyen hata (sessizce yutuldu)")
             pass
 
     # Geriye dönük uyum adı (PDF görüntüleyici çağrıları kullanıyor).
@@ -1217,23 +1607,45 @@ class BrowserTab(QWidget):
         self._apply_internal_page_settings(self.web_page, self.initial_url.toString())
         
         self.view.setPage(self.web_page)
-        self.web_page.titleChanged.connect(self.title_changed.emit)
-        self.web_page.urlChanged.connect(self._on_url_changed_for_viewer_ownership)
-        self.web_page.urlChanged.connect(self.url_changed.emit)
-        self.web_page.iconChanged.connect(self.icon_changed.emit)
-        self.web_page.loadFinished.connect(self.load_finished.emit)
-        self.web_page.loadProgress.connect(self.load_progress.emit)
-        self.web_page.featurePermissionRequested.connect(self._handle_permission_request)
-        self.web_page.loadStarted.connect(self._on_load_started)
-        self.web_page.urlChanged.connect(self._dismiss_stale_permission_popups)
-        self.web_page.loadFinished.connect(self._on_load_finished)
-        # HTML5 tam ekran (ör. YouTube'un tam ekran düğmesi): bu sinyal
-        # bağlanmazsa sayfanın tam ekran isteği HİÇ işlenmez ve düğme
-        # işlevsiz kalır.
-        self.web_page.fullScreenRequested.connect(self._handle_fullscreen_request)
-        # Ses durumu (sekme ikonu + sessize alma göstergesi)
-        self.web_page.audioMutedChanged.connect(self._emit_audio_state)
-        self.web_page.recentlyAudibleChanged.connect(self._emit_audio_state)
+        # Bu bağlantıların TAMAMı _disconnect_page() tarafından koparılabilir
+        # olmalı; bu yüzden liste burada tek yerde toplanır.
+        self._page_connections = [
+            (self.web_page.titleChanged, self.title_changed.emit),
+            (self.web_page.urlChanged, self._on_url_changed_for_viewer_ownership),
+            (self.web_page.urlChanged, self.url_changed.emit),
+            (self.web_page.iconChanged, self.icon_changed.emit),
+            (self.web_page.loadFinished, self.load_finished.emit),
+            (self.web_page.loadProgress, self.load_progress.emit),
+            (self.web_page.featurePermissionRequested, self._handle_permission_request),
+            (self.web_page.loadStarted, self._on_load_started),
+            (self.web_page.urlChanged, self._dismiss_stale_permission_popups),
+            (self.web_page.loadFinished, self._on_load_finished),
+            (self.web_page.loadingChanged, self._on_loading_changed),
+            (self.web_page.loadProgress, self._on_load_progress),
+            # Sekme çökmesi: bağlanmazsa kullanıcı BOŞ BEYAZ sekme görür ve
+            # tarayıcının çöktüğünü sanır (Chrome'un "Aw, Snap" sayfası).
+            (self.web_page.renderProcessTerminated, self._on_render_process_terminated),
+            # HTML5 tam ekran (örn. YouTube'un tam ekran düğmesi): bu sinyal
+            # bağlanmazsa sayfanın tam ekran isteği HİÇ işlenmez ve düğme
+            # işlevsiz kalır.
+            (self.web_page.fullScreenRequested, self._handle_fullscreen_request),
+            (self.web_page.audioMutedChanged, self._emit_audio_state),
+            (self.web_page.recentlyAudibleChanged, self._emit_audio_state),
+        ]
+        # Qt 6.7+ (eski dağıtım paketlerinde yok).
+        for name, slot in (("desktopMediaRequested", self._on_desktop_media_requested),
+                           ("webAuthUxRequested", self._on_web_auth_requested)):
+            if hasattr(self.web_page, name):
+                self._page_connections.append((getattr(self.web_page, name), slot))
+        for _signal, _slot in self._page_connections:
+            _signal.connect(_slot)
+        # HTTPS-Only geri dönüşü sayfa katmanında olur (adres yükseltmesi
+        # orada yapılıyor); uyarı üst katmana bu geri çağrı ile gider.
+        self.web_page.https_upgrade_failed = self._on_https_upgrade_failed
+        # Ana çerçeve gezinmesi bildirimi (ağ yokken hızlı hata).
+        self.web_page.navigation_started_callback = self._nav_watch_start
+        # Sertifika kartı kullanıcıyı beklerken "ağ yok" hatası gösterilmesin.
+        self.web_page.certificate_prompt_callback = self._nav_watch_stop
 
         # Video tam ekran durumunda view, layout'tan çıkartılıp bağımsız
         # tam ekran pencere yapıldığından bu bayrak restore/reparent
@@ -1272,7 +1684,7 @@ class BrowserTab(QWidget):
         dev_view = QWebEngineView()
         dev_view.setPage(dev_page)
         win = QDialog(self, Qt.WindowType.Window)
-        win.setWindowTitle("Geliştirici Araçları" if self.lang == "tr" else "Developer Tools")
+        win.setWindowTitle(_t("browser_tab.developer_tools", self.lang))
         lay = QVBoxLayout(win)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.addWidget(dev_view)
@@ -1289,12 +1701,14 @@ class BrowserTab(QWidget):
             if self.web_page is not None:
                 self.web_page.setDevToolsPage(None)
         except RuntimeError:
+            log.debug("RuntimeError — beklenen durum (sessizce yutuldu)", exc_info=True)
             pass
         try:
             self._devtools_page.deleteLater()
             self._devtools_view.deleteLater()
             self._devtools_win.deleteLater()
         except RuntimeError:
+            log.debug("RuntimeError — beklenen durum (sessizce yutuldu)", exc_info=True)
             pass
         self._devtools_win = self._devtools_page = self._devtools_view = None
 
@@ -1331,14 +1745,565 @@ class BrowserTab(QWidget):
         self.layout.addWidget(self.view)  # tekrar sekme içine yerleşir
         self.view.show()
 
+    # Ana çerçeve gezinmesi ağ yokken beyaz ekranı uzatarak mı? İzle.
+    # (bkz. CustomWebPage.navigation_started_callback / _nav_watch_start)
+    _NAV_WATCH_DEADLINE_MS = 3500
+    # Ad çözüldü ama sayfa hâlâ hiç veri almadıysa (Chromium kendi
+    # çözümleyicisiyle takılıyor olabilir) daha uzun beklenir.
+    _NAV_WATCH_DEADLINE_SLOW_MS = 12000
+    # Chromium "sunucu yanıt verdi" eşiği.
+    _NAV_WATCH_PROGRESS_OK = 70
+
     def _on_load_started(self):
+        # view yoksa sekme askıya alınmış (ya da kapanmak üzere) demektir.
+        # Sinyal kuyruktan gecikmeli geldiği için hâlâ tetiklenebilir;
+        # self.view.url() çağrısı AttributeError verir ve PyQt6 bunu
+        # qFatal'e çevirip süreci çökertir. (Ana önlem: _disconnect_page.)
+        if self.is_suspended or self.view is None:
+            return
         self._page_loading = True
+        # Yeni gezinme başladı: bekleyen hata sayfası gösterimi geçersiz
+        # (kullanıcı hata ekranı gelmeden yeni bir adrese tıklamış olabilir).
+        self._cancel_pending_error_page()
+        # Hata sayfasının betikleri YENİDEN çalışıyor: teşdiş yazmadan önce
+        # sayfanın hazır olduğundan emin olmak gerekir.
+        self._error_page_ready = False
+        # NOT: Ağ yokluğu bekçisinin jetonu BURADA temizlenmez. loadStarted,
+        # acceptNavigationRequest'ten SONRA gelir; temizlik yapılsaydı az
+        # önce başlatılan bekçi kendini iptal ederdi. Bekçi yalnız yeni bir
+        # gezinme bildirimi (_nav_watch_start) ya da yerleşen yükleme
+        # (_on_load_finished) ile durur.
+        try:
+            if not self.view.url().toString().startswith(
+                    "%s://error" % gem_internal_pages.SCHEME):
+                self._error_page_for = ""
+                self._error_page_kind = ""
+        except RuntimeError:
+            log.debug("RuntimeError — beklenen durum (sessizce yutuldu)", exc_info=True)
+            pass
 
     def _on_load_finished(self, ok: bool):
+        # Askıya alınmış/ kapanmış sekmede gecikmeli loadFinished: view yok.
+        # Aşağıdaki self.view.url() ve _handle_load_failure() ikisi de
+        # view'a dokunuyor. (Ana önlem: _disconnect_page.)
+        if self.is_suspended or self.view is None:
+            return
         self._page_loading = False
+        self._nav_watch_stop()
         if ok:
             # SPA sitelerin DOM'u tamamen çizmesi için 150ms yerine 800ms bekliyoruz.
             QTimer.singleShot(800, self._capture_thumbnail)
+            try:
+                self._error_page_ready = self.view.url().toString().startswith(
+                    "%s://error" % gem_internal_pages.SCHEME)
+            except RuntimeError:
+                log.debug("RuntimeError — beklenen durum (sessizce yutuldu)", exc_info=True)
+                self._error_page_ready = False
+            # Hata sayfası hazırsa bekleyen teşhisi (DNS/bağlantı) yaz.
+            if self._error_page_ready and self._pending_error_detail:
+                QTimer.singleShot(150, self._flush_pending_failure_reason)
+            return
+        self._handle_load_failure()
+
+    def _on_loading_changed(self, info):
+        """Harici uygulama bağlantısı (mailto:, zoommtg:…) bir yükleme
+        hatası DEĞİLDİR.
+
+        Chromium böyle bir gezinmeyi iptal edip loadFinished(False) yayınlar;
+        hata sayfası gösterilirse kullanıcının açık sayfası kaybolur. Bu
+        sinyal loadFinished'ten hemen sonra gelir ve iptal edilen GERÇEK
+        adresi taşır; gösterimi bekleyen hata sayfası burada iptal edilir."""
+        if (info.status() == QWebEngineLoadingInfo.LoadStatus.LoadStoppedStatus
+                and info.url().scheme().lower() not in _WEB_SCHEMES):
+            self._cancel_pending_error_page()
+
+    # ---------------- hata sayfası ----------------
+    # Yüklenemeyen sayfa / çöken sekme için gem://error gösterilir.
+    #
+    # NEDEN GECİKTİRİLİYOR: Chromium, kullanıcı sayfa yüklenmeden önce
+    # başka bir adrese tıkladığında da loadFinished(False) yayınlar (iptal
+    # edilmiş gezinme). Hata sayfası hemen yüklenirse kullanıcının yeni
+    # sayfası 300 ms sonra ezilirdi. Bu yüzden gösterim kısa bir tek
+    # atımlık zamanlayıcıya bağlanır ve yeni bir yükleme başlayınca
+    # iptal edilir.
+
+    def _cancel_pending_error_page(self):
+        timer = getattr(self, "_error_timer", None)
+        if timer is not None:
+            try:
+                timer.stop()
+            except RuntimeError:
+                log.debug("RuntimeError — beklenen durum (sessizce yutuldu)", exc_info=True)
+                pass
+
+    def _defer_load(self, url_str: str):
+        """Gecikmeli yükleme — loadFinished/renderProcessTerminated
+        İŞLEYİCİSİNİN İÇİNDEN doğrudan setUrl() ÇAĞIRMAK.
+
+        Ölçüldü: setUrl() → acceptNavigationRequest → QWebEnginePagePrivate
+        ::navigationRequested yolunda, loadFinished sinyalinin Python
+        yuvası içinden yeniden çağrıldığında Qt qFatal ile SÜRECİ
+        DÜŞÜRÜYOR ("QObject recursion detected"). Bu yüzden her iki olay
+        da daima bir sonraki olay döngüsüne bırakılır.
+        """
+        if not url_str:
+            return
+        QTimer.singleShot(0, lambda: self._load_now(url_str))
+
+    def _load_now(self, url_str: str):
+        if self.view is None or self.web_page is None:
+            return
+        try:
+            self.view.setUrl(QUrl(url_str))
+        except RuntimeError:
+            log.debug("RuntimeError — beklenen durum (sessizce yutuldu)", exc_info=True)
+            pass
+
+    # ---------------- ağ yokken hızlı hata (beyaz ekran kısaltma) --------
+    # ÖLÇÜLEN SORUN: internetsiz ortamda (uçak modu, bozuk yönlendirici,
+    # portal ağı) Chromium ad çözümlemesi ~10 saniye sonra vazgeçiyor ve
+    # kullanıcı O SÜRE boyunca boş beyaz ekrana bakıyor. Hata sayfası ancak
+    # bundan sonra geliyordu.
+    #
+    # ÇÖZÜM: ana çerçeve gezinmesi başlarken ad ARKA PLANDA çözülür; süre
+    # dolduğunda hâlâ çözülmemişse hata sayfası hemen gösterilir.
+    #
+    # GÜVENLİK (yanlış pozitif olmaması için):
+    #   * İKİ FARKLI SÜRE vardır ve bu ölçümle belirlendi:
+    #       - Ad çözüleMEDİyse 3.5 sn (ağ büyük ihtimalle yok).
+    #       - Ad çözüldüyse 12 sn. Çünkü "ad çözüldü" tek başına ağın
+    #         çalıştığı anlamına gelmiyor: glibc çözümlemeyi
+    #         systemd-resolved'in D-Bus'ı üzerinden yapabilirken Chromium
+    #         kendi çözümleyicisiyle (UDP) başarısız olabiliyor. Ölçüldü:
+    #         bu durumda Chromium 2 × 10 sn bekleyip ancak sonra hata
+    #         veriyordu.
+    #   * Chromium'da loadProgress >= 70 "sunucu yanıt verdi, gövde
+    #     yükleniyor" demektir (0 = başladı, 70 = commit, 100 = bitti).
+    #     O seviyeye gelmek ağın çalıştığının kesin kanıtıdır ve bekçiyi
+    #     hemen durdurur — YAVAŞ AMA ÇALIŞAN siteler yanlışlıkla hata
+    #     sayfası görmez.
+    #   * Sayfa bu sürede BAŞARIYLA yüklenirse zamanlayıcı durdurulur.
+    #   * Yerel/özel ağ adresleri, kendi iç sayfalarımız ve hata sayfası
+    #     hiç izlenmez.
+    #   * VPN/Tor açıkken KAPALI kalır: ad çözümlemesi o zaman proxy'de
+    #     yapılır, yerel çözümleme yanlışlıkla "ağ yok" der.
+    #   * Geciken iş parçacığı sonucu GECELİR ve atılır (token eşleşmesi).
+
+    def _nav_watch_start(self, url_str: str):
+        """Ana çerçeve gezinmesini ağ yokluğuna karşı izlemeye başlat."""
+        self._nav_watch_stop()
+        page = self.web_page
+        if page is None or not getattr(page, "nav_watch_enabled", False):
+            return
+        # nav_watch_enabled pencere ayarından gelir ve başka pencerede açılan
+        # VPN'i bilmez; yerel DNS sorgusu gezilen siteyi sızdırırdı.
+        if vpn_proxy_active():
+            return
+        try:
+            url = QUrl(url_str)
+            if (url.scheme() or "").lower() not in ("http", "https"):
+                return
+            if not url.host() or _is_local_or_private_target(url):
+                return
+            host = url.host().lower()
+            port = url.port(443 if url.scheme() == "https" else 80)
+        except Exception:
+            log.exception("Exception — beklenmeyen hata (sessizce yutuldu)")
+            return
+        # Aynı host için çözümleme KISA SÜRE ÖNCE yapıldıysa tekrar
+        # sorgulamaya gerek yok: ağ çalışıyor demektir.
+        if time.monotonic() - self._dns_ok_time.get(host, 0.0) < 20.0:
+            return
+        token = "%s|%s" % (url_str, time.monotonic())
+        self._nav_watch_token = token
+        self._nav_watch_timer.start(self._NAV_WATCH_DEADLINE_MS)
+
+        def worker():
+            import socket
+            ok = False
+            try:
+                socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
+                ok = True
+            except Exception:
+                log.exception("Exception — beklenmeyen hata (sessizce yutuldu)")
+                pass
+            try:
+                self._dns_resolved.emit(token, host, ok)
+            except RuntimeError:
+                log.debug("RuntimeError — beklenen durum (sessizce yutuldu)", exc_info=True)
+                pass          # sekme kapanmış
+
+        try:
+            import threading
+            threading.Thread(target=worker, daemon=True).start()
+        except Exception:
+            log.exception("Exception — beklenmeyen hata (sessizce yutuldu)")
+            pass
+
+    def _nav_watch_stop(self):
+        token = getattr(self, "_nav_watch_token", "")
+        self._nav_watch_token = ""
+        if token:
+            try:
+                self._nav_watch_timer.stop()
+            except RuntimeError:
+                log.debug("RuntimeError — beklenen durum (sessizce yutuldu)", exc_info=True)
+                pass
+
+    def _on_dns_resolved(self, token: str, host: str, ok: bool):
+        """Arka plan ad çözümlemesi bitti."""
+        if not ok:
+            return
+        self._dns_ok_time[host] = time.monotonic()
+        if token and token == getattr(self, "_nav_watch_token", ""):
+            # Ad çözüldü: kısa süreyi uzat ama Iptal etme. Ağın gerçekten
+            # çalıştığının kanıtı sayfanın veri almaya başlamasıdır.
+            self._nav_watch_timer.start(self._NAV_WATCH_DEADLINE_SLOW_MS)
+
+    def _on_load_progress(self, value: int):
+        """Chromium ilerleme değeri: >=70 sunucu yanıtı demektir."""
+        if value >= self._NAV_WATCH_PROGRESS_OK:
+            self._nav_watch_stop()
+
+    def _on_nav_watch_timeout(self):
+        """Süre doldu, hâlâ çözülmedi: ağ yok → beklemeden hata sayfası."""
+        target = self._nav_watch_token.split("|", 1)[0]
+        self._nav_watch_token = ""
+        if not target:
+            return
+        if self.view is None or self.web_page is None:
+            return
+        # Sayfa bu arada BAŞARIYLA yüklendiyse müdahale etme.
+        if not self._page_loading:
+            return
+        self._cancel_pending_error_page()
+        self._pending_error_detail = None
+        self._error_target = target
+        # Kısa bekleme (normal yolun 400 ms'i yerine): gezinme hâlâ
+        # yükleniyor, yani iptal edilmiş bir gezinme değil; ama yine de
+        # az önce yerleşmiş başarılı bir yüklemeye kısa bir şans tanınır.
+        self._error_timer.setInterval(150)
+        self._error_timer.start()
+        self._probe_failure_reason(target)
+
+    def _show_pending_error_page(self):
+        """Zamanlayıcı tetiklendi: biriken hata sayfasını göster."""
+        target = self._error_target
+        self._error_target = ""
+        if target:
+            self._show_error_page(target)
+            # Kesin hata kodunu (DNS / bağlantı) ARKA PLANDA yokla; hata
+            # sayfası bu arada genel metni gösterir, sonuç gelince güncellenir.
+            self._probe_failure_reason(target)
+
+    def _show_error_page(self, url_str: str, kind: str = "load",
+                         code: str = ""):
+        """gem://error sayfasını gösterir (tek giriş noktası)."""
+        if self.view is None or self.web_page is None:
+            return
+        # Aynı adres için ikinci kez hata sayfası açılmaz: kullanıcı zaten
+        # orada (araya girip geri dönmek isteyebilir), tekrar açmak geçmişi
+        # silerdi.
+        try:
+            if (self._error_page_for == url_str and self._error_page_kind == kind
+                    and self.view.url().toString().startswith(
+                        "%s://error" % gem_internal_pages.SCHEME)):
+                return
+        except RuntimeError:
+            log.debug("RuntimeError — beklenen durum (sessizce yutuldu)", exc_info=True)
+            return
+        self._error_page_for = url_str
+        self._error_page_kind = kind
+        try:
+            target = gem_internal_pages.error_url(url_str, kind, code)
+        except Exception:
+            log.exception("Exception — beklenmeyen hata (sessizce yutuldu)")
+            return
+        self._defer_load(target.toString())
+
+    def _eligible_for_error_page(self, url_str: str) -> bool:
+        """Bu adres için hata sayfası gösterilmeli mi?
+
+    Gösterilmeyenler:
+      * kendi iç sayfalarımız (gem://…, about:blank, data:, blob:,
+        qrc:, view-source:) — kendi hatalarımızı hata sayfasıyla
+        gizlemek, kullanıcıya "tarayıcı bozuldu" izlenimi verir.
+      * ürettiğimiz geçici dosyalar (yeni sekme, PDF görüntüleyici).
+      * dosya sistemindeki yerel dosyalar: ERR_FILE_NOT_FOUND bir ağ
+        hatası değil; kullanıcı dosyayı taşımıştır, hata sayfası yerine
+        dosya yolu bilgisi daha doğru olurdu ama mevcut davranışı da
+        değiştirmiyoruz.
+    """
+        if not url_str or self.is_suspended:
+            return False
+        if _is_trusted_temp_file_url(url_str) or gem_internal_pages.is_internal_url(url_str):
+            return False
+        try:
+            scheme = QUrl(url_str).scheme().lower()
+        except Exception:
+            log.exception("Exception — beklenmeyen hata (sessizce yutuldu)")
+            return False
+        return scheme in ("http", "https")
+
+    def _handle_load_failure(self):
+        try:
+            failed = self.web_page.url().toString()
+        except RuntimeError:
+            log.debug("RuntimeError — beklenen durum (sessizce yutuldu)", exc_info=True)
+            return
+        # Bu adres bizim yükselttiğimiz bir https adresi mi? Öyleyse
+        # kullanıcı http'ye geri dönsün (HTTPS-Only "önce dene, olmazsa
+        # uyar" davranışı) ve hata sayfası GÖSTERİLMESİN.
+        original = ""
+        try:
+            original = self.web_page.take_https_upgrade(failed)
+        except Exception:
+            log.exception("Exception — beklenmeyen hata (sessizce yutuldu)")
+            original = ""
+        if original:
+            # Aynı yükseltme için loadFinished(False) birden fazla kez
+            # gelirse geri düşüş YALNIZCA bir kez yapılır: aksi halde kullanıcı
+            # aynı uyarı kartını ve aynı yeniden yüklemeyi defalarca görürdü.
+            if failed in self._https_fallback_done:
+                return
+            self._https_fallback_done.add(failed)
+            if len(self._https_fallback_done) > 64:
+                self._https_fallback_done.clear()
+            self.web_page.allow_http_for(original)
+            callback = getattr(self.web_page, "https_upgrade_failed", None)
+            if callable(callback):
+                try:
+                    callback(original, failed)
+                except Exception:
+                    log.exception("Exception — beklenmeyen hata (sessizce yutuldu)")
+                    pass
+            # Geciktirilerek yüklenir (bkz. _defer_load: loadFinished yuvası
+            # içinden setUrl() süreci düşürüyor).
+            self._defer_load(original)
+            return
+        if not self._eligible_for_error_page(failed):
+            return
+        self._cancel_pending_error_page()
+        self._pending_error_detail = None
+        self._error_target = failed
+        self._error_timer.setInterval(400)      # normal yol: iptal yarışına karşı
+        self._error_timer.start()
+
+    # ---------------- hata teşhisi (paket seviyesi) ----------------
+    # NEDEN: PyQt6 QWebEnginePage ağ hata KODUNU vermez (loadFinished
+    # yalnız True/False). Kullanıcı "ERR_NAME_NOT_RESOLVED" yerine
+    # genel bir metin görüyordu. Burada hata anında DNS çözümlemesi ve
+    # kısa bir TCP bağlantısı denenir; sonuç hata sayfasına geri gönderilir.
+    #
+    # GÜVENLİK/DAYANIKLILIK: iş ARKA PLAN iş parçacığında yapılır
+    # (getaddrconnect saniyeler sürebilir ve donmuş bir arayüz bırakırdı),
+    # iş parçacığı daemon'dur ve sekme kapanırsa sonuç sessizce düşer.
+
+    _PROBE_CONNECT_TIMEOUT = 2.5
+
+    def _probe_failure_reason(self, url_str: str):
+        # Yoklama siteye DOĞRUDAN bağlanır; VPN açıkken gerçek IP'yi ve DNS
+        # sorgusunu sızdırırdı.
+        if vpn_proxy_active():
+            return
+        try:
+            url = QUrl(url_str)
+            host = url.host() or ""
+            if not host:
+                return
+            port = url.port(url.scheme() == "https" and 443 or 80)
+        except Exception:
+            log.exception("Exception — beklenmeyen hata (sessizce yutuldu)")
+            return
+        # Aynı host için kısa süre içinde ikinci yoklama yapılmaz: çevrimdışı
+        # kullanıcı birden çok sekme açtığında her hata için DNS sorgusu
+        # tekrarlanmasın (ağ yoksa bu sorgular saniyeler sürebilir).
+        stamp = time.monotonic()
+        if stamp - self._last_probe_host_time.get(host, 0.0) < 15.0:
+            return
+        self._last_probe_host_time[host] = stamp
+        probe_token = url_str
+
+        def worker():
+            import socket
+            code = hint = ""
+            try:
+                infos = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
+            except socket.gaierror:
+                log.exception("Exception — beklenmeyen hata (sessizce yutuldu)")
+                code, hint = "ERR_NAME_NOT_RESOLVED", "dns"
+            except Exception:
+                log.exception("Exception — beklenmeyen hata (sessizce yutuldu)")
+                return
+            if not code:
+                # DNS çözüldü: bağlantı kurulamadı mı, reddedildi mi?
+                last = None
+                for family, socktype, proto, _canon, addr in (infos or [])[:2]:
+                    sock = None
+                    try:
+                        sock = socket.socket(family, socktype, proto)
+                        sock.settimeout(self._PROBE_CONNECT_TIMEOUT)
+                        sock.connect(addr)
+                        code, hint = "ERR_CONNECTION_FAILED", "conn"
+                        break
+                    except Exception as exc:      # noqa: BLE001
+                        log.exception("Exception — beklenmeyen hata (sessizce yutuldu)")
+                        last = exc
+                    finally:
+                        if sock is not None:
+                            try:
+                                sock.close()
+                            except Exception:
+                                log.exception("Exception — beklenmeyen hata (sessizce yutuldu)")
+                                pass
+                else:
+                    err = str(last or "")
+                    if "refused" in err.lower():
+                        code, hint = "ERR_CONNECTION_REFUSED", "conn"
+                    elif "timed out" in err.lower():
+                        code, hint = "ERR_CONNECTION_TIMED_OUT", "conn"
+            if not code:
+                return
+            # Arayüz iş parçacığına dönüş: sinyal otomatik kuyruklanır.
+            try:
+                self._failure_probed.emit(probe_token, code, hint)
+            except RuntimeError:
+                log.debug("RuntimeError — beklenen durum (sessizce yutuldu)", exc_info=True)
+                pass  # sekme kapanmış
+
+        try:
+            import threading
+            threading.Thread(target=worker, daemon=True).start()
+        except Exception:
+            log.exception("Exception — beklenmeyen hata (sessizce yutuldu)")
+            pass
+
+    def _apply_failure_reason(self, url_str: str, code: str, hint: str):
+        """Yoklama sonucunu HESAPLA ve yaz.
+
+        Sonuç önce `_pending_error_detail` olarak saklanır, sonra yazılır:
+        yoklama hata sayfası yüklenmeden bitmiş olabilir (yerel hata
+        durumunda çok hızlıdır) ve betikler henüz tanımlı değilken
+        çağırmak sessizce hiçbir iş yapmıyordu. Yazma denemesi
+        `_flush_pending_failure_reason` içinde yapılır.
+        """
+        if self.view is None or self.web_page is None:
+            return
+        self._pending_error_detail = (url_str, code, hint)
+        self._flush_pending_failure_reason()
+
+    def _flush_pending_failure_reason(self):
+        """Bekleyen teşdişi, hata sayfası hazırsa sayfaya yaz.
+
+        Yalnız hâlâ AYNI hata sayfası açıkken yazılır: kullanıcı bu arada
+        başka bir adrese geçtiyse sonuç eski sayfaya gider.
+        """
+        pending = self._pending_error_detail
+        if not pending or self.view is None or self.web_page is None:
+            return
+        if not self._error_page_ready:
+            return  # sayfa hâlâ hazır değil; sonraki loadFinished'te denenir
+        url_str, code, hint = pending
+        try:
+            current = self.view.url().toString()
+        except RuntimeError:
+            log.debug("RuntimeError — beklenen durum (sessizce yutuldu)", exc_info=True)
+            return
+        if not current.startswith("%s://error" % gem_internal_pages.SCHEME) \
+                or self._error_url_of_page(current) != url_str:
+            self._pending_error_detail = None
+            return
+        self._pending_error_detail = None
+        try:
+            self.web_page.runJavaScript(
+                "window.__gemErrorDetail(%s, %s);"
+                % (json.dumps(code), json.dumps(hint)))
+        except RuntimeError:
+            log.debug("RuntimeError — beklenen durum (sessizce yutuldu)", exc_info=True)
+            pass
+
+    def session_url(self) -> str:
+        """Oturuma yazılacak adres.
+
+        Hata sayfasındaki sekme için açılamayan ASIL adres döner: internet
+        ya da VPN yokken yapılan kayıt sekmeleri kaybettirmesin."""
+        if self.is_suspended:
+            url = self.saved_url.toString()
+        elif self.view is not None:
+            url = self.view.url().toString() or self.initial_url.toString()
+        else:
+            return ""
+        if url.startswith("%s://error" % gem_internal_pages.SCHEME):
+            return self._error_url_of_page(url)
+        return url
+
+    def retry_failed_load(self) -> None:
+        """Sekme bir yükleme hatası sayfasındaysa asıl adresi yeniden dener."""
+        if self.view is None:
+            return
+        if self._error_timer.isActive() and self._error_target:
+            # Hata sayfası henüz gösterilmedi (400 ms'lik bekleme).
+            self._cancel_pending_error_page()
+            self._defer_load(self._error_target)
+            return
+        if self._error_page_kind != "load":
+            return
+        current = self.view.url().toString()
+        if current.startswith("%s://error" % gem_internal_pages.SCHEME):
+            self._defer_load(self._error_url_of_page(current))
+
+    @staticmethod
+    def _error_url_of_page(page_url: str) -> str:
+        """gem://error adresinden hata sayfasının taşıdığı hedef adres.
+
+        DİKKAT: PyQt6'da QUrlQuery.queryItemValue'in İKİNCİ parametresi
+        "varsayılan değer" DEĞİL, biçimlendirme seçeneğidir. Metin olarak
+        verilen varsayılan ("") TypeError verir ve yol (bloğu içinde
+        yutularak) boş dize dönerdi.
+        """
+        try:
+            from PyQt6.QtCore import QUrlQuery
+            return QUrlQuery(QUrl(page_url)).queryItemValue(
+                "u", QUrl.ComponentFormattingOption.FullyDecoded)
+        except Exception:
+            log.exception("Exception — beklenmeyen hata (sessizce yutuldu)")
+            return ""
+
+    def _on_render_process_terminated(self, domain, code):
+        """Sekmenin render süreci çöktü ("Eyvah!" sayfası).
+
+        QtWebEngine bu sinyalde belleği serbest bırakır; aynı sayfayı
+        yeniden yüklemek çoğu durumda sekmeyi ayağa kaldırır. Kendi
+        iç sayfalarımız çökerse (gem://…, yeni sekme dosyası) hata
+        sayfası gösterilmez: kullanıcı zaten içerdiği bir sayfadaydı ve
+        sessizce yeniden yüklenmesi daha doğrudur.
+        """
+        try:
+            current = self.view.url().toString() if self.view is not None else ""
+        except RuntimeError:
+            log.debug("RuntimeError — beklenen durum (sessizce yutuldu)", exc_info=True)
+            return
+        self._cancel_pending_error_page()
+        if not self._eligible_for_error_page(current):
+            # Kendi iç sayfamız çöktü: sessizce yeniden yükle (geciktirerek,
+            # bkz. _defer_load).
+            QTimer.singleShot(0, lambda: self._reload_now())
+            return
+        self._show_error_page(current, kind="crash",
+                              code="RENDERER_CRASHED")
+
+    def _reload_now(self):
+        if self.view is None:
+            return
+        try:
+            self.view.reload()
+        except RuntimeError:
+            log.debug("RuntimeError — beklenen durum (sessizce yutuldu)", exc_info=True)
+            pass
+
+    def _on_https_upgrade_failed(self, http_url: str, https_url: str):
+        """HTTPS-Only geri dönüşü: kullanıcıya şifresiz bağlantı uyarısı."""
+        self.https_fallback.emit(http_url)
 
     @staticmethod
     def _pixmap_has_content(pixmap: QPixmap) -> bool:
@@ -1367,24 +2332,42 @@ class BrowserTab(QWidget):
                     return True
         return False
 
-    def _capture_thumbnail(self, force: bool = False):
+    def _capture_thumbnail(self, just_hidden: bool = False):
+        """Sekmenin ekrandaki son karesini `_thumbnail` olarak sakla.
+
+        `just_hidden=True` yalnız hideEvent'ten gelir: widget az önce
+        görünürdü ama Qt, hideEvent'i teslim ederken görünürlüğü HEMEN
+        kaldırdığı için `isVisible()` her zaman False döner.
+
+        GÖRÜNÜRLÜK KURALI (önemli): QWebEngineView üzerinde `grab()` YALNIZCA
+        widget gerçekten görünürken güvenlidir. Gizli bir web view'a grab()
+        yapmak (a) zaten boş/siyah bir görüntü döndürür — aşağıdaki
+        `_pixmap_has_content` onu eler — ve (b) Qt tarafında geçici bir
+        renderer karesi için ASILI geri çağrı bırakır. Bu asılı çağrı
+        uygulama normal çalışırken görünmez; süreç KAPANIRKEN, yorumlayıcı
+        yok edilirken kullanıma-göre-dokunma ile segfault verir.
+
+        Ölçüm (offscreen, pencere hiç gösterilmemiş, bir sekme arka planda
+        uyutuluyor): görünürlük kontrolü atlanırken 16 koşudan 6-9'u
+        çöktü; aşağıdaki kontrol açıkken 0/16.
+
+        Bu yüzden `force` bayrağı kaldırıldı: "zorla" demek, görünmeyen bir
+        web view'dan geçersiz kare almaktan ibaretti."""
         if self.is_suspended or self.view is None:
             return
 
-        # ÖNEMLİ: Sekme ekranda görünmüyorsa (arka plandaysa) grab() işlemi
-        # yapma — aksi takdirde boş veya siyah ekran kaydeder. TEK istisna
-        # force=True: hideEvent/suspend akışında widget TAM O ANA gizlenmektedir
-        # ve Qt'da hideEvent içinde isVisible() daima False döner; sekme
-        # değişimindeki "son görüntüyü yakala" mantığı bu kontrol yüzünden
-        # hiçbir zaman çalışmıyordu. force=True çağrılarında grab
-        # denenir; ama düz-renk/boş sonuç _pixmap_has_content ile elenip
-        # eski geçerli küçük resim korunur.
-        if not force and not self.isVisible():
+        visible = self.isVisible()
+        if not visible and just_hidden:
+            # Widget az önce ekrandaydı; üst pencere hâlâ görünür mü?
+            win = self.window()
+            visible = win is not None and win.isVisible()
+        if not visible:
             return
 
         try:
             pixmap = self.view.grab()
         except RuntimeError:
+            log.debug("RuntimeError — beklenen durum (sessizce yutuldu)", exc_info=True)
             return
         if self._pixmap_has_content(pixmap):
             # İçerik doğrulaması tam boy grab üzerinde yapılır; saklanan
@@ -1397,9 +2380,9 @@ class BrowserTab(QWidget):
                 Qt.TransformationMode.SmoothTransformation,
             )
 
-    # Kullanıcı sekme değiştirdiğinde, sekme arka plana atılmadan hemen ÖNCE son görüntüyü yakala
+# Kullanıcı sekme değiştirdiğinde, sekme arka plana atılmadan hemen ÖNCE son görüntüyü yakala
     def hideEvent(self, event):
-        self._capture_thumbnail(force=True)
+        self._capture_thumbnail(just_hidden=True)
         super().hideEvent(event)
 
     def showEvent(self, event):
@@ -1425,6 +2408,7 @@ class BrowserTab(QWidget):
         try:
             return pdf_viewer.is_viewer_url(self.view.url())
         except RuntimeError:
+            log.debug("RuntimeError — beklenen durum (sessizce yutuldu)", exc_info=True)
             return False  # sekme kapanmış olabilir
 
     # PDF görüntüleyicinin kendi zoom butonları. Tıklatmak, sayfanın kendi
@@ -1455,6 +2439,7 @@ class BrowserTab(QWidget):
         try:
             self.web_page.runJavaScript(js)
         except RuntimeError:
+            log.debug("RuntimeError — beklenen durum (sessizce yutuldu)", exc_info=True)
             return False
         # Sayfa zoom'u değişmediği için zoom_factor da DEĞİŞMEZ: ne
         # zoom_changed yayınlanır (site bazlı zoom kaydı tetiklenmez — zaten
@@ -1518,6 +2503,13 @@ class BrowserTab(QWidget):
         # Aksi halde http://bank.com ya da https://bank.com:8443, gerçek
         # https://bank.com ile AYNI "bank.com" metnini gösterip izni alabiliyor.
         origin_str = self._origin_str(origin)
+        if getattr(feature, "name", "") in _NO_REMEMBER_FEATURES:
+            approved, self._approved_share_origin = self._approved_share_origin, ""
+            if approved == origin_str and self.web_page is not None:
+                # Kullanıcı az önce paylaşacağı ekranı seçti; ikinci kez sorma.
+                self.web_page.setFeaturePermission(
+                    origin, feature, QWebEnginePage.PermissionPolicy.PermissionGrantedByUser)
+                return
         main_window = self.window()
         incognito = bool(getattr(main_window, "is_incognito", False))
         rememberable = (not incognito) and self._permission_rememberable(origin, feature)
@@ -1541,19 +2533,34 @@ class BrowserTab(QWidget):
         accent = gem_theme.get_accent_color(getattr(main_settings, "current", None)) if main_settings else None
         popup = PermissionPopup(origin_str, feature, lang=self.lang, parent=main_window, accent=accent,
                                 remember=rememberable)
-        # completed → kararı uygula + listeyi güncelle (popup deleteLater
+        # decided → kararı uygula + listeyi güncelle (popup deleteLater
         # edilir; referansı listede kalmışsa silinmiş nesneye erişim çökerdi)
-        popup.completed.connect(
+        popup.decided.connect(
             lambda granted, p=popup, o=origin, f=feature:
             self._on_permission_completed(p, o, f, granted))
-        # stack_index: BANA dahil olmayan mevcut kart sayısı — append'ten
-        # ÖNCE hesaplanır (aksi halde kart kendi yüksekliği kadar aşağı kayar)
-        stack = len(self._active_permission_popups)
         self._active_permission_popups.append(popup)
-        popup.show_at(anchor, stack_index=stack)
-        popup.raise_()
+        popup.show_at(anchor)
         # NOT: odak çalmaz — kullanıcı arkadaki sayfada yazmaya/tıklamaya
         # devam edebilir (non-modal child overlay).
+
+    def _on_desktop_media_requested(self, request):
+        origin = self._origin_str(self.web_page.url())
+        self._approved_share_origin = ""
+        apply_choice = gem_screen_share.choose_source(request, self.window(), origin, self.lang)
+        if apply_choice is not None:
+            self._approved_share_origin = origin
+            gem_screen_share.allow_capture(self.web_page)
+            apply_choice()
+
+    def _on_web_auth_requested(self, request):
+        from gem_browser.passkeys import WebAuthPrompt
+        self._cancel_web_auth()
+        self._web_auth_prompt = WebAuthPrompt(request, self.window(), self.lang)
+
+    def _cancel_web_auth(self):
+        prompt, self._web_auth_prompt = self._web_auth_prompt, None
+        if prompt is not None:
+            prompt.cancel()
 
     def _on_permission_completed(self, popup, origin: QUrl, feature, granted: bool):
         if popup in self._active_permission_popups:
@@ -1573,6 +2580,7 @@ class BrowserTab(QWidget):
                 perms[self._permission_key(origin, feature)] = "granted" if granted else "denied"
                 main_settings.save()
         except RuntimeError:
+            log.debug("RuntimeError — beklenen durum (sessizce yutuldu)", exc_info=True)
             pass
         policy = (
             QWebEnginePage.PermissionPolicy.PermissionGrantedByUser
@@ -1596,10 +2604,12 @@ class BrowserTab(QWidget):
                 popup.reject()
 
     def _close_all_permission_popups(self):
+        self._cancel_web_auth()
         for popup in list(self._active_permission_popups):
             popup.reject()
 
     def show_find_bar(self):
+        self._style_find_bar()
         self._position_find_bar()
         self.find_bar.show()
         self.find_bar.raise_()
@@ -1625,6 +2635,7 @@ class BrowserTab(QWidget):
             try:
                 app.focusChanged.disconnect(self._on_app_focus_changed)
             except (TypeError, RuntimeError):
+                log.debug("RuntimeError, TypeError — beklenen durum (sessizce yutuldu)", exc_info=True)
                 pass
             self._find_focus_connected = False
 
@@ -1638,6 +2649,7 @@ class BrowserTab(QWidget):
             try:
                 app.focusChanged.disconnect(self._on_app_focus_changed)
             except (TypeError, RuntimeError):
+                log.debug("RuntimeError, TypeError — beklenen durum (sessizce yutuldu)", exc_info=True)
                 pass
             self._find_focus_connected = False
 
@@ -1675,6 +2687,7 @@ class BrowserTab(QWidget):
                 self.web_page.runJavaScript(
                     "if(document.fullscreenElement){document.exitFullscreen();}")
             except RuntimeError:
+                log.debug("RuntimeError — beklenen durum (sessizce yutuldu)", exc_info=True)
                 pass
             self._exit_view_fullscreen()
             return True
@@ -1708,6 +2721,7 @@ class BrowserTab(QWidget):
             total = result.numberOfMatches()
             active = result.activeMatch()
         except AttributeError:
+            log.debug("AttributeError — beklenen durum (sessizce yutuldu)", exc_info=True)
             return
         if not self.find_input.text():
             self.find_count_label.setText("")
@@ -1718,6 +2732,14 @@ class BrowserTab(QWidget):
 
     def suspend(self):
         if self.is_suspended or not self.view: return
+        # EN ÖNCE sayfa->sekme bağlantılarını kes. deleteLater() ertelenmiş
+        # olduğu için sayfa nesnesi bir sonraki olay döngüsü turunun sonuna
+        # kadar yaşar; bu turda kuyrukta bekleyen sinyaller (loadStarted,
+        # loadProgress, titleChanged…) teslim edilir ve self.view artık
+        # None olduğu için slot'lar AttributeError fırlatır. PyQt6 bunu
+        # yakalanmamış istisna sayıp qFatal() çağırır → süreç çöker.
+        # (bkz. _disconnect_page)
+        self._disconnect_page()
         # find bar'ın app-seviyesi odak dinleyicisi askıya alınan sekmeye
         # bağlı kalmasın (cleanup() da yapıyor, ama askıya alma view'i
         # yok etmeden önce burada koparmak daha doğru).
@@ -1730,30 +2752,53 @@ class BrowserTab(QWidget):
         # Geliştirici araçları view'e bağlı; sayfa yok edilmeden kapat.
         self.close_devtools()
         self._close_all_permission_popups()
-        # Widget hâlâ görünürken (uyutma işleminin başında) son görüntüyü
-        # yakala; view yok edilmeden önce grab edilmesi gerekir.
-        self._capture_thumbnail(force=True)
+        # ÖNEMLİ: burada _capture_thumbnail() ÇAĞRILMAZ. suspend() yalnız
+        # ARKA PLAN sekmelerine uygulanır (_auto_suspend_tab ve
+        # _enforce_max_live_tabs ikisi de current_tab()'ı dışlar), yani
+        # view'in widget'ı her zaman gizlidir. Gizli bir QWebEngineView'a
+        # grab() yapmak geçersiz bir kare üretir (blok önizlemeyi bozar) ve
+        # renderer'da asılı bir geri çağrı bırakıp süreç kapanırken
+        # segfault'a yol açar (bkz. _capture_thumbnail'ın görünürlük
+        # kuralı). Sekmenin geçerli önizlemesi zaten showEvent/hideEvent
+        # tarafından daha önce yakalanmıştır.
         self.saved_url = self.view.url()
         self.layout.removeWidget(self.view)
+        # ÖNEMLİ: page'i view'den ÖNCE ayır ve ikisini AYRI ayrı yok et.
+        # Bu, sekme KAPANIRKEN kullanılan cleanup() yolunun birebir aynısı
+        # (bkz. cleanup(): web_page.deleteLater() + view.setPage(None) +
+        # view.deleteLater()).
+        #
+        # Neden: web_page, QObject hiyerarşisinde view'in ÇOCUĞUDUR. Sadece
+        # `view.deleteLater()` çağrılırsa sayfa, view'in yıkıcısı içinde
+        # örtük olarak silinir — QWebEngineView'in kendi sayfa işaretçisi
+        # ve QtWebEngine'in iç muhasebesi hâlâ o nesneyi gösterirken
+        # kullanıma erişiliyor. Sonuç kullanıma-göre-dokunma (use-after-
+        # free) ve bunun görüldüğü yer Python çökmüyor: süreç, uygulama
+        # normal şekilde çalışırken KAPANIRKEN, yorumlayıcı yok edilirken
+        # segfault veriyordu. Ölçüm: yalnızca uyutulan sekme olan koşularda
+        # 62 koşudan 8'i çöktü (aynı senaryo uyutma olmadan 0/62).
+        #
+        # `setPage(None)` çağrısı view'in sayfa işaretçisini düşürür;
+        # `deleteLater()` iki nesneyi de olay döngüsünde, artık birbirine
+        # referans vermeyen halde yok eder.
+        self.view.setPage(None)
+        if self.web_page is not None:
+            self.web_page.deleteLater()
         self.view.deleteLater()
         self.view = None
-        # ÖNEMLİ: web_page, view'in çocuğu (parent) olduğu için view
-        # deleteLater() ile silinince web_page de C++ tarafında yok
-        # edilecek. Ama self.web_page referansını None'a çekmezsek elimizde
-        # "zombi" bir nesne kalır: Python tarafında hâlâ dolu (not None)
-        # görünür ama altındaki C++ nesnesi ölüdür. Bu da örneğin cleanup()
-        # içindeki "if self.web_page is not None" kontrolünü yanıltıp
-        # uyuyan bir sekme kapatıldığında silinmiş bir nesne üzerinde
-        # .setUrl() çağrılmasına (RuntimeError / çökme) ya da belleğin
-        # düzgün serbest bırakılmamasına yol açıyordu.
+        # Python tarafındaki referanslar da düşürülmeli: aksi halde elimizde
+        # "zombi" nesne kalır — kodda dolu (not None) görünür ama altındaki
+        # C++ nesnesi ölmüştür. Bu, cleanup() içindeki "if self.web_page is
+        # not None" kontrolünü yanıltıp uyuyan bir sekme kapatıldığında
+        # silinmiş bir nesne üzerinde .setUrl() çağrılmasına yol açıyordu.
         self.web_page = None
 
         self.suspend_widget = QWidget(self)
         s_layout = QVBoxLayout(self.suspend_widget)
-        msg = "💤 Bu sekme RAM tasarrufu için uyutuldu.\n\nUykudan uyandırmak için sekmenize tıklamanız yeterlidir." if self.lang == "tr" else "💤 This tab is sleeping to save RAM.\n\nClick anywhere to wake it up."
+        msg = _t("browser_tab.this_tab_is_sleeping_to_save_ram_click_any", self.lang)
         lbl = QLabel(msg)
         lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        lbl.setStyleSheet("color: #888888; font-size: 14px;")
+        lbl.setStyleSheet("color: #8c8c90; font-size: 14px;")
         s_layout.addWidget(lbl)
         
         self.layout.addWidget(self.suspend_widget)
@@ -1790,12 +2835,14 @@ class BrowserTab(QWidget):
         try:
             url = url if isinstance(url, QUrl) else QUrl(str(url or ""))
         except Exception:
+            log.exception("Exception — beklenmeyen hata (sessizce yutuldu)")
             url = QUrl("")
         owned = getattr(self, "_owned_viewer_file", None)
         if url is not None and pdf_viewer.is_viewer_url(url):
             try:
                 path = url.toLocalFile()
             except Exception:
+                log.exception("Exception — beklenmeyen hata (sessizce yutuldu)")
                 path = ""
             if path and owned != path:
                 if owned:
@@ -1809,6 +2856,12 @@ class BrowserTab(QWidget):
     def cleanup(self):
         self._close_all_permission_popups()
         self._disconnect_find_focus()
+        # Kapanan sekmenin sayfası da bir olay döngüsü turunun sonuna kadar
+        # yaşar; o turda kuyruktaki sinyalleri alan slot'lar artık None'a
+        # düşmüş alanlara (self.view) dokunup AttributeError fırlatır ve
+        # PyQt6 bunu qFatal ile süreç çökmesine çevirir. Suspend ile aynı
+        # önlem (bkz. _disconnect_page).
+        self._disconnect_page()
         owned = getattr(self, "_owned_viewer_file", None)
         if owned:
             pdf_viewer.unmark_viewer_file(owned)

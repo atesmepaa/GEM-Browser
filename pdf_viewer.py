@@ -37,6 +37,9 @@ from urllib.parse import quote, unquote, urlparse
 
 import certifi
 
+from gem_browser.styles import css_font_family  # noqa: E402
+from gem_browser.paths import atomic_write_text, secure_open, log
+
 from PyQt6.QtCore import QUrl
 from gem_browser.tor_vpn import urlopen_with_proxy
 
@@ -140,9 +143,11 @@ def _purge_temp_dir() -> None:
             try:
                 os.remove(os.path.join(path, name))
             except OSError:
+                log.exception("OSError — beklenmeyen hata (sessizce yutuldu)")
                 pass
         os.rmdir(path)
     except OSError:
+        log.exception("OSError — beklenmeyen hata (sessizce yutuldu)")
         pass
 
 
@@ -155,6 +160,7 @@ def _temp_dir() -> str:
     try:
         os.chmod(path, 0o700)
     except OSError:
+        log.exception("OSError — beklenmeyen hata (sessizce yutuldu)")
         pass
     _TEMP_DIR = path
     atexit.register(_purge_temp_dir)
@@ -182,6 +188,7 @@ def unmark_viewer_file(path: str) -> None:
     try:
         _ACTIVE_FILES.remove(os.path.abspath(path))
     except ValueError:
+        log.debug("ValueError — beklenen durum (sessizce yutuldu)", exc_info=True)
         pass
 
 
@@ -189,6 +196,7 @@ def is_viewer_file_active(path: str) -> bool:
     try:
         return os.path.abspath(path) in _ACTIVE_FILES
     except (TypeError, ValueError):
+        log.debug("TypeError, ValueError — beklenen durum (sessizce yutuldu)", exc_info=True)
         return False
 
 
@@ -231,6 +239,7 @@ def _source_filename(source: str) -> str:
             name = os.path.basename(source)
         return name or "belge.pdf"
     except Exception:
+        log.exception("Exception — beklenmeyen hata (sessizce yutuldu)")
         return "belge.pdf"
 
 
@@ -249,7 +258,8 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
 <meta charset="utf-8">
 <title>__TITLE__</title>
 <style>
-  html, body { margin: 0; padding: 0; height: 100%; background: #1e1e22; }
+  :root { color-scheme: dark; }
+  html, body { margin: 0; padding: 0; height: 100%; background: #1f1f20; }
 
   /* --- Sayfa numarası etiketinin yerleşimi -----------------------------
      ÖLÇÜLEN GERÇEK DEĞERLER (Qt WebEngine / Chromium):
@@ -272,31 +282,31 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
   #toolbar {
     position: fixed; top: 0; left: 0; right: 0; height: 42px; z-index: 10;
     display: flex; align-items: center; gap: 6px; padding: 0 12px;
-    background: #242429; color: #d8d8de; border-bottom: 1px solid #333338;
-    font-family: 'Segoe UI', 'Ubuntu', sans-serif; font-size: 13px;
+    background: #2a2a2b; color: #e6e6e7; 
+    font-family: __FONT__; font-size: 13px;
     user-select: none;
   }
   #toolbar button {
-    background: #33333a; color: #d8d8de; border: 1px solid #43434a;
+    background: transparent; color: #e6e6e7; border: none; font-family: inherit;
     border-radius: 6px; min-width: 30px; height: 28px; cursor: pointer;
     font-size: 14px; line-height: 1; padding: 0 8px;
   }
-  #toolbar button:hover { background: #43434c; }
-  #toolbar .sep { width: 1px; height: 20px; background: #43434a; margin: 0 4px; }
+  #toolbar button:hover { background: #434345; }
+  #toolbar .sep { width: 1px; height: 18px; background: #434345; margin: 0 4px; }
   #toolbar a#dl {
-    background: #33333a; color: #d8d8de; border: 1px solid #43434a;
+    background: transparent; color: #e6e6e7; border: none;
     border-radius: 6px; height: 28px; display: inline-flex; align-items: center;
     padding: 0 10px; cursor: pointer; text-decoration: none;
   }
-  #toolbar a#dl:hover { background: #43434c; }
+  #toolbar a#dl:hover { background: #434345; }
   #pnum { min-width: 70px; text-align: center; }
-  #status { margin-left: auto; color: #8a8a94; font-size: 12px; }
+  #status { margin-left: auto; color: #a8a8ab; font-size: 12px; }
   /* padding-top = --scroll-pad - --page-gap: ilk sayfanın üstü, etiketi de
      araç çubuğunun altında bırakacak şekilde konumlanır. */
   #pages { padding: 40px 0 30px; }
   .pageWrap { position: relative; margin: var(--page-gap) auto; width: fit-content;
               scroll-margin-top: var(--scroll-pad);
-              box-shadow: 0 2px 14px rgba(0,0,0,.55); background: #52525c; }
+              box-shadow: 0 1px 6px rgba(0,0,0,.4); background: #4c4c4e; }
   .pageWrap canvas { display: block; }
   /* --- Metin katmanı -----------------------------------------------------
      PDF sayfaları <canvas> olarak çizilir; canvas yalnızca pikseldir,
@@ -321,12 +331,12 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
   /* Araç çubuğu zaten user-select:none; sayfa metni seçilebilir kalmalı. */
   .pageWrap { -webkit-user-select: text; user-select: text; }
   .pageNumTag {
-    position: absolute; top: var(--tag-rise); left: 0; color: #8a8a94; font-size: 11px;
-    font-family: 'Segoe UI', 'Ubuntu', sans-serif;
+    position: absolute; top: var(--tag-rise); left: 0; color: #a8a8ab; font-size: 11px;
+    font-family: __FONT__;
   }
   #err {
-    margin: 80px auto; max-width: 480px; color: #e8e8ee; text-align: center;
-    font-family: 'Segoe UI', 'Ubuntu', sans-serif; font-size: 14px; white-space: pre-line;
+    margin: 80px auto; max-width: 480px; color: #e6e6e7; text-align: center;
+    font-family: __FONT__; font-size: 14px; white-space: pre-line;
   }
 </style>
 </head>
@@ -340,7 +350,7 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
   <button id="zoomin" title="Yakınlaştır">+</button>
   <button id="fit" title="Genişliğe sığdır">Sığdır</button>
   <span class="sep"></span>
-  <a id="dl" style="__DL_HIDE__" title="İndir" href="__DL_HREF__">⬇ İndir</a>
+  <a id="dl" style="__DL_HIDE__" title="İndir" href="__DL_HREF__">İndir</a>
   <span id="status"></span>
 </div>
 <div id="pages"></div>
@@ -623,8 +633,12 @@ def fetch_pdf_to_temp(url: str, max_bytes: int = 200 * 1024 * 1024, timeout: int
     # Tamamini RAM'e yuklemek yerine diske parca parca akit (buyuk PDF'lerde
     # 200 MB'lik RAM sicramasini onler).
     try:
+        # .part dosyasi parca parca AKITILIR; bu yuzden atomic_write_text
+        # kullanilamaz (her turda tum dosyayi yeniden yazmak 200 MB'lik
+        # PDF'lerde is parcaklamasi olurdu). secure_open ayni korumayi
+        # (0600 izin, O_EXCL, O_NOFOLLOW) akis halinde saglar.
         with urlopen_with_proxy(req, timeout=timeout, context=ctx) as resp, \
-                open(tmp, "wb") as f:
+                secure_open(tmp, "wb") as f:
             total = 0
             first = True
             while True:
@@ -650,6 +664,7 @@ def fetch_pdf_to_temp(url: str, max_bytes: int = 200 * 1024 * 1024, timeout: int
             if os.path.exists(tmp):
                 os.remove(tmp)
         except OSError:
+            log.exception("OSError — beklenmeyen hata (sessizce yutuldu)")
             pass
         raise
     return dest
@@ -682,6 +697,7 @@ def build_viewer_url(source: str, display_name: str = None, download_url: str = 
             try:
                 needs_write = os.path.getsize(file_path) == 0
             except OSError:
+                log.exception("OSError — beklenmeyen hata (sessizce yutuldu)")
                 needs_write = True
 
         if needs_write:
@@ -701,6 +717,7 @@ def build_viewer_url(source: str, display_name: str = None, download_url: str = 
                 dl_href = "#"
                 dl_hide = "display:none"
             html = (_HTML_TEMPLATE
+                    .replace("__FONT__", css_font_family())
                     .replace("__TITLE__", safe_title)
                     .replace("__SRC_JSON__", _json_for_script(_marker_url(source)))
                     .replace("__DL_HREF__", dl_href.replace('"', "&quot;"))
@@ -712,11 +729,12 @@ def build_viewer_url(source: str, display_name: str = None, download_url: str = 
                 # ortada ölür/disk dolar ve BOŞ OLMAYAN parçalı bir HTML
                 # kalır; önbellek "boyut != 0" diye onu geçerli sayıp
                 # bir daha üretmiyor, sonraki her açılış kırık sayfa
-                # gösteriyordu. .part'a yazıp os.replace ile atomik al.
-                part = file_path + ".part"
-                with open(part, "w", encoding="utf-8") as f:
-                    f.write(html)
-                os.replace(part, file_path)
+                # gösteriyordu.
+                # Düz `open(part, "w")` ayrıca 0644 bırakıyordu (umask'a
+                # göre) ve O_EXCL olmadığı için sembolik bağ saldırısına
+                # açıktı. atomic_write_text geçici dosyayı 0600 + O_EXCL
+                # ile açıp os.replace ile atomik olarak taşıyor.
+                atomic_write_text(file_path, html)
             except OSError as exc:
                 raise PdfViewerUnavailable(str(exc)) from exc
 
@@ -766,6 +784,7 @@ def _cleanup_old(current: str):
         try:
             protected.add(os.path.abspath(current))
         except Exception:
+            log.exception("Exception — beklenmeyen hata (sessizce yutuldu)")
             pass
         tdir = _temp_dir()
 
@@ -778,6 +797,7 @@ def _cleanup_old(current: str):
             try:
                 os.remove(old)
             except OSError:
+                log.exception("OSError — beklenmeyen hata (sessizce yutuldu)")
                 pass
 
         # --- 2) korunan anahtarlar ---
@@ -818,6 +838,7 @@ def _cleanup_old(current: str):
             try:
                 os.remove(path)
             except OSError:
+                log.exception("OSError — beklenmeyen hata (sessizce yutuldu)")
                 pass
 
         # 3a) sayı sınırı: en yeni _KEEP_SRC_FILES dışında kalanlar.
@@ -841,6 +862,7 @@ def _cleanup_old(current: str):
                 try:
                     total += os.path.getsize(src)
                 except OSError:
+                    log.exception("OSError — beklenmeyen hata (sessizce yutuldu)")
                     pass
             return total
 
@@ -861,8 +883,10 @@ def _cleanup_old(current: str):
                     continue  # hâlâ süren bir indirme olabilir
                 os.remove(part)
             except OSError:
+                log.exception("OSError — beklenmeyen hata (sessizce yutuldu)")
                 pass
     except Exception:
+        log.exception("Exception — beklenmeyen hata (sessizce yutuldu)")
         pass
 
 

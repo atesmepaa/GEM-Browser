@@ -13,20 +13,18 @@ from urllib.parse import unquote, urlparse
 
 import certifi
 from PyQt6.QtCore import QObject, Qt, pyqtSignal, QUrl, QThread, QTimer
-from PyQt6.QtWidgets import (
-    QApplication, QFileDialog, QDialog, QVBoxLayout, QHBoxLayout,
-    QLabel, QPushButton, QProgressBar
-)
+from PyQt6.QtWidgets import QFileDialog, QProgressBar
 from PyQt6.QtWebEngineCore import QWebEngineDownloadRequest
 
-from gem_browser.paths import config_path, secure_chmod
-from gem_browser.modern_popup import show_modern_confirm, show_modern_info
+from gem_browser.i18n import t as _t  # noqa: E402
+from gem_browser.paths import config_path, secure_chmod, log
+from gem_browser.modern_popup import (
+    show_modern_confirm, show_modern_info, OverlayPopup,
+    _popup_theme, _popup_accent,
+)
 from gem_browser.tor_vpn import urlopen_with_proxy
 
 HISTORY_FILE = config_path("gem_downloads.json")
-
-POPUP_MARGIN = 16
-POPUP_SPACING = 10
 
 # Python tarafından çekilen kaynaklar (bağlam menüsü) için üst sınır.
 URL_FETCH_MAX = 25 * 1024 * 1024
@@ -86,6 +84,7 @@ def suggest_name(url: str, mime: str) -> str:
             ext = (mime or "").split("/")[-1].split("+")[0] or "bin"
             name = "gorsel.%s" % ext
     except Exception:
+        log.exception("Exception — beklenmeyen hata (sessizce yutuldu)")
         name = "gorsel"
     return name[:120] or "gorsel"
 
@@ -143,6 +142,7 @@ def fetch_url_bytes(url: str, referer: str = "", max_bytes: int = URL_FETCH_MAX,
         try:
             total = int(resp.headers.get("Content-Length") or 0)
         except (TypeError, ValueError):
+            log.debug("TypeError, ValueError — beklenen durum (sessizce yutuldu)", exc_info=True)
             total = 0
         mime = (resp.headers.get_content_type() or "").lower()
         while True:
@@ -163,84 +163,70 @@ def fetch_url_bytes(url: str, referer: str = "", max_bytes: int = URL_FETCH_MAX,
     return data, (mime or guess_mime(url, data))
 
 
-class DownloadPopup(QDialog):
+class DownloadPopup(OverlayPopup):
     """
     Sağ üst köşede beliren, kapatılsa bile indirmeyi durdurmayan küçük
-    indirme bildirimi. Pencereyi kapatmak (X) sadece popup'ı gizler;
-    indirme yalnızca "İptal" butonuna basılınca durur.
+    indirme bildirimi. Kartı kapatmak (X) yalnızca gizler; indirme
+    yalnızca "İptal" butonuna basılınca durur.
     Duraklat/Devam butonu pause_toggled sinyali verir; karar manager'da.
     """
 
     pause_toggled = pyqtSignal()
 
     def __init__(self, file_name, lang="tr", parent=None):
-        super().__init__(parent)
         self.lang = lang
-        self._allow_close = False
         self._paused = False
 
-        self.setWindowTitle("İndiriliyor" if lang == "tr" else "Downloading")
-        self.setWindowFlags(
-            Qt.WindowType.Tool
-            | Qt.WindowType.WindowStaysOnTopHint
-            | Qt.WindowType.WindowCloseButtonHint
+        starting = _t("downloads.starting", lang)
+        bar = QProgressBar()
+        bar.setRange(0, 100)
+        bar.setValue(0)
+        bar.setTextVisible(False)
+        bar.setFixedHeight(8)
+
+        super().__init__(
+            parent,
+            file_name,
+            starting,
+            [(_t("downloads.pause", lang), "pause"),
+             (_t("downloads.cancel", lang), "cancel")],
+            icon_glyph="⬇️",
+            theme=_popup_theme(parent),
+            accent=_popup_accent(parent),
+            placement="top_right",
+            extra_widget=bar,
+            close_behavior="hide",
+            focusable=False,
+            role_keeps_open={"pause", "cancel"},
         )
-        self.setFixedWidth(340)
-
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(14, 12, 14, 12)
-
-        starting = "Başlatılıyor..." if lang == "tr" else "Starting..."
-        self.label = QLabel(f"{file_name}\n{starting}")
-        layout.addWidget(self.label)
-
-        self.bar = QProgressBar()
-        self.bar.setRange(0, 100)
-        self.bar.setValue(0)
-        layout.addWidget(self.bar)
-
-        btn_row = QHBoxLayout()
-        btn_row.addStretch()
-
-        self.pause_btn = QPushButton("⏸ Duraklat" if lang == "tr" else "⏸ Pause")
+        self.label = self.card.message_label
+        self.bar = bar
+        self.pause_btn = self.card.button_for_role("pause")
+        self.cancel_btn = self.card.button_for_role("cancel")
         self.pause_btn.clicked.connect(self.pause_toggled.emit)
-        btn_row.addWidget(self.pause_btn)
 
-        self.cancel_btn = QPushButton("İptal Et" if lang == "tr" else "Cancel")
-        btn_row.addWidget(self.cancel_btn)
-        layout.addLayout(btn_row)
+    def set_status_text(self, text):
+        self.label.setText(text)
+        self.refresh_layout()
 
     def set_paused(self, paused: bool):
         self._paused = bool(paused)
         if self.lang == "tr":
-            self.pause_btn.setText("▶ Devam Et" if self._paused else "⏸ Duraklat")
+            self.pause_btn.setText("Devam Et" if self._paused else "Duraklat")
         else:
-            self.pause_btn.setText("▶ Resume" if self._paused else "⏸ Pause")
-
-    def closeEvent(self, event):
-        # Kullanıcı pencereyi (X) kapatırsa: sadece gizle, indirmeye dokunma.
-        if self._allow_close:
-            event.accept()
-        else:
-            event.ignore()
-            self.hide()
+            self.pause_btn.setText("Resume" if self._paused else "Pause")
 
     def finish_and_close(self):
-        self._allow_close = True
-        self.close()
-        self.deleteLater()
+        self._dispose()
 
-    def position_top_right(self, parent=None, stack_index=0):
-        self.adjustSize()
-        if parent is not None and parent.isVisible():
-            geo = parent.frameGeometry()
-            x = geo.x() + geo.width() - self.width() - POPUP_MARGIN
-            y = geo.y() + POPUP_MARGIN + stack_index * (self.height() + POPUP_SPACING)
-        else:
-            screen = QApplication.primaryScreen().availableGeometry()
-            x = screen.x() + screen.width() - self.width() - POPUP_MARGIN
-            y = screen.y() + POPUP_MARGIN + stack_index * (self.height() + POPUP_SPACING)
-        self.move(x, y)
+
+def _finish_popup(popup):
+    if popup is None:
+        return
+    try:
+        popup.finish_and_close()
+    except RuntimeError:
+        log.debug("RuntimeError — beklenen durum (sessizce yutuldu)", exc_info=True)
 
 
 def safe_delete_thread(thread):
@@ -259,6 +245,7 @@ def safe_delete_thread(thread):
             QTimer.singleShot(100, lambda: safe_delete_thread(thread))
             return
     except RuntimeError:
+        log.debug("RuntimeError — beklenen durum (sessizce yutuldu)", exc_info=True)
         return  # zaten yok edilmiş
     thread.deleteLater()
 
@@ -297,6 +284,7 @@ class _UrlFetchThread(QThread):
             try:
                 self._sock = resp.fp.raw._sock
             except Exception:
+                log.exception("Exception — beklenmeyen hata (sessizce yutuldu)")
                 self._sock = None
 
     def request_stop(self):
@@ -317,6 +305,7 @@ class _UrlFetchThread(QThread):
             try:
                 sock.shutdown(socket.SHUT_RDWR)
             except (OSError, AttributeError):
+                log.exception("AttributeError, OSError — beklenmeyen hata (sessizce yutuldu)")
                 pass
 
     def run(self):
@@ -327,6 +316,7 @@ class _UrlFetchThread(QThread):
                 on_progress=lambda got, total: self.progress_changed.emit(got, total),
                 on_response=self._set_resp)
         except DownloadCancelled:
+            log.debug("DownloadCancelled — kontrol akışı, hata değil (kullanici iptal etti (bilinçli eylem))", exc_info=True)
             self.done_cancel.emit()
             return
         except Exception as exc:
@@ -335,6 +325,7 @@ class _UrlFetchThread(QThread):
             # iptalidir. İptal bayrağı önce kontrol ediliyor: aksi halde
             # kullanıcı "İndirme başarısız oldu: timed out" hata kartı
             # görüyordu.
+            log.exception("Exception — beklenmeyen hata (sessizce yutuldu)")
             if self._state.get("cancelled"):
                 self.done_cancel.emit()
             else:
@@ -378,6 +369,7 @@ class DownloadManager(QObject):
                     data = json.load(f)
                     return data if isinstance(data, list) else []
             except Exception:
+                log.exception("Exception — beklenmeyen hata (sessizce yutuldu)")
                 return []
         return []
 
@@ -389,6 +381,7 @@ class DownloadManager(QObject):
                 json.dump(self.history, f, indent=4, ensure_ascii=False)
             secure_chmod(HISTORY_FILE)
         except Exception:
+            log.exception("Exception — beklenmeyen hata (sessizce yutuldu)")
             pass
 
     def get_history(self):
@@ -458,6 +451,7 @@ class DownloadManager(QObject):
             else:
                 subprocess.Popen(["xdg-open", path])
         except Exception:
+            log.exception("Exception — beklenmeyen hata (sessizce yutuldu)")
             pass
 
     @staticmethod
@@ -513,7 +507,7 @@ class DownloadManager(QObject):
             "(the QtWebEngine package ships without built-in PDF viewer resources). "
             "Download the file silently and open it in your system PDF viewer?"
         )
-        title = "PDF Görüntüleyici" if lang == "tr" else "PDF Viewer"
+        title = _t("downloads.pdf_viewer", lang)
         if show_modern_confirm(self.parent, msg, title=title, lang=lang):
             tmp_dir = tempfile.mkdtemp(prefix="gem_pdf_")
             safe_name = os.path.basename(default_name) or "belge.pdf"
@@ -541,10 +535,11 @@ class DownloadManager(QObject):
         try:
             os.makedirs(default_dir, exist_ok=True)
         except Exception:
+            log.exception("Exception — beklenmeyen hata (sessizce yutuldu)")
             pass
 
         default_path = os.path.join(default_dir, default_name)
-        title = "Dosyayı Kaydet" if lang == "tr" else "Save File"
+        title = _t("downloads.save_file", lang)
 
         if self.parent:
             self.parent.show()
@@ -571,10 +566,7 @@ class DownloadManager(QObject):
             download_request.setDownloadFileName(file_name)
 
             popup = DownloadPopup(file_name, lang=lang, parent=self.parent)
-            popup.position_top_right(self.parent, stack_index=len(self.active_downloads))
-            popup.show()
-            popup.raise_()
-            popup.activateWindow()
+            popup.show_top_right()
 
             req_id = download_request.id()
             self.active_downloads[req_id] = {
@@ -589,7 +581,7 @@ class DownloadManager(QObject):
             }
             popup.pause_toggled.connect(lambda: self.toggle_pause(req_id))
 
-            status_label = "İndiriliyor" if lang == "tr" else "Downloading"
+            status_label = _t("downloads.downloading", lang)
             self._add_history_entry(req_id, file_name, file_path, status_label)
 
             # Sadece "İptal Et" butonu indirmeyi gerçekten durdurur.
@@ -626,6 +618,7 @@ class DownloadManager(QObject):
         try:
             os.makedirs(default_dir, exist_ok=True)
         except Exception:
+            log.exception("Exception — beklenmeyen hata (sessizce yutuldu)")
             pass
         default_path = os.path.join(default_dir, suggested_name)
 
@@ -634,7 +627,7 @@ class DownloadManager(QObject):
             self.parent.raise_()
             self.parent.activateWindow()
 
-        title = "Görseli Kaydet" if lang == "tr" else "Save Image"
+        title = _t("downloads.save_image", lang)
         dialog = QFileDialog(self.parent, title, default_path)
         dialog.setAcceptMode(QFileDialog.AcceptMode.AcceptSave)
         dialog.setOption(QFileDialog.Option.DontUseNativeDialog, True)
@@ -654,10 +647,7 @@ class DownloadManager(QObject):
                               parent=self.parent)
         popup.pause_btn.setVisible(False)   # tek geçişli çekimde duraklatma anlamsız
         self._popups[req_id] = popup
-        popup.position_top_right(self.parent, stack_index=len(self.active_downloads))
-        popup.show()
-        popup.raise_()
-        popup.activateWindow()
+        popup.show_top_right()
 
         state = {"cancelled": False}
         file_name = os.path.basename(file_path)
@@ -675,6 +665,7 @@ class DownloadManager(QObject):
                 try:
                     thread.request_stop()
                 except RuntimeError:
+                    log.debug("RuntimeError — beklenen durum (sessizce yutuldu)", exc_info=True)
                     pass
 
         self.active_downloads[req_id] = {
@@ -692,11 +683,11 @@ class DownloadManager(QObject):
             "total": 0,
         }
 
-        status = "İndiriliyor" if lang == "tr" else "Downloading"
+        status = _t("downloads.downloading", lang)
         self._add_history_entry(req_id, file_name, file_path, status)
 
         popup.cancel_btn.clicked.connect(_cancel)
-        popup.cancel_btn.clicked.connect(popup.finish_and_close)
+        popup.cancel_btn.clicked.connect(lambda *_: _finish_popup(popup))
 
         def progress(received, total):
             try:
@@ -708,7 +699,7 @@ class DownloadManager(QObject):
                 else:
                     popup.bar.setRange(0, 0)
                     text = "%.1f MB" % (received / 1048576.0)
-                popup.label.setText("%s\n%s" % (file_name, text))
+                popup.set_status_text(text)
                 info = self.active_downloads.get(req_id)
                 if info is not None:
                     info["received"] = received
@@ -716,6 +707,7 @@ class DownloadManager(QObject):
                     info["progress_text"] = text
                 self.progress_changed.emit(req_id)
             except RuntimeError:
+                log.debug("RuntimeError — beklenen durum (sessizce yutuldu)", exc_info=True)
                 pass  # popup/pencere kapanmış
 
         thread = _UrlFetchThread(url, referer, state, self)
@@ -736,6 +728,7 @@ class DownloadManager(QObject):
         try:
             self._url_threads.remove(thread)
         except ValueError:
+            log.debug("ValueError — beklenen durum (sessizce yutuldu)", exc_info=True)
             pass
         safe_delete_thread(thread)
 
@@ -760,22 +753,26 @@ class DownloadManager(QObject):
             try:
                 thread.request_stop()
             except RuntimeError:
+                log.debug("RuntimeError — beklenen durum (sessizce yutuldu)", exc_info=True)
                 pass  # zaten yok edilmiş
         for thread in threads:
             try:
                 if not thread.isRunning():
                     continue
             except RuntimeError:
+                log.debug("RuntimeError — beklenen durum (sessizce yutuldu)", exc_info=True)
                 continue
             try:
                 thread.setParent(None)
             except RuntimeError:
+                log.debug("RuntimeError — beklenen durum (sessizce yutuldu)", exc_info=True)
                 continue
             _DETACHED_URL_THREADS.add(thread)
             try:
                 thread.finished.connect(
                     lambda th=thread: _forget_detached_url_thread(th))
             except RuntimeError:
+                log.debug("RuntimeError — beklenen durum (sessizce yutuldu)", exc_info=True)
                 _DETACHED_URL_THREADS.discard(thread)
         self._url_threads = [t for t in self._url_threads
                              if t in _DETACHED_URL_THREADS]
@@ -786,43 +783,54 @@ class DownloadManager(QObject):
             with open(file_path, "wb") as f:
                 f.write(data)
         except OSError as exc:
+            log.exception("OSError — beklenmeyen hata (sessizce yutuldu)")
             self._fail_url_download(req_id, thread, str(exc), lang)
             return
         if popup is not None:
-            popup.finish_and_close()
+            _finish_popup(popup)
             self._popups.pop(req_id, None)
         self._cleanup_active(req_id, close_popup=False)
         self._update_history_entry(
-            req_id, status=("Tamamlandı" if lang == "tr" else "Completed"))
+            req_id, status=(_t("downloads.completed", lang)))
         self._restack()
 
     def _fail_url_download(self, req_id, thread, message, lang):
         popup = self._popups.get(req_id)
         if popup is not None:
-            popup.finish_and_close()
+            _finish_popup(popup)
             self._popups.pop(req_id, None)
         self._cleanup_active(req_id, close_popup=False)
         self._update_history_entry(
-            req_id, status=("Başarısız" if lang == "tr" else "Failed"))
+            req_id, status=(_t("downloads.failed", lang)))
         self._restack()
         try:
+            # non_blocking + coalesce_key ZORUNLU: bu slot, QThread'in
+            # kuyruğa aldığı done_fail sinyalinden gelir, yani olay döngüsü
+            # ZATEN çalışıyorken buraya düşüyoruz. Senkron show_modern_info
+            # iç içe QEventLoop açtığı için her başarısız indirme bir
+            # öncekini tetikliyordu: N hata → N iç içe döngü → N derinlikte
+            # yığın, ~N×5 sn donma ve N=120'de çekirdek dökümü. Aynı hata
+            # kartı zaten ekrandaysa yenisi de açılmıyor (tüm hatalar
+            # gem://downloads sayfasında listeleniyor).
             show_modern_info(
                 self.parent,
                 ("İndirme başarısız oldu: %s" % message) if lang == "tr"
                 else ("Download failed: %s" % message),
-                title=("İndirme" if lang == "tr" else "Download"),
-                lang=lang, warning=True)
+                title=(_t("downloads.download", lang)),
+                lang=lang, warning=True,
+                non_blocking=True, coalesce_key="download_failed")
         except Exception:
+            log.exception("Exception — beklenmeyen hata (sessizce yutuldu)")
             pass
 
     def _cancel_url_download(self, req_id, thread, lang):
         popup = self._popups.get(req_id)
         if popup is not None:
-            popup.finish_and_close()
+            _finish_popup(popup)
             self._popups.pop(req_id, None)
         self._cleanup_active(req_id, close_popup=False)
         self._update_history_entry(
-            req_id, status=("İptal edildi" if lang == "tr" else "Cancelled"))
+            req_id, status=(_t("downloads.cancelled", lang)))
         self._restack()
 
     def toggle_pause(self, req_id):
@@ -831,6 +839,7 @@ class DownloadManager(QObject):
             try:
                 req_id = int(req_id)
             except (TypeError, ValueError):
+                log.debug("TypeError, ValueError — beklenen durum (sessizce yutuldu)", exc_info=True)
                 return
         info = self.active_downloads.get(req_id)
         if not info:
@@ -845,6 +854,7 @@ class DownloadManager(QObject):
             else:
                 req.resume()
         except RuntimeError:
+            log.debug("RuntimeError — beklenen durum (sessizce yutuldu)", exc_info=True)
             return  # istek bu sırada bitmiş/silinmiş olabilir
         now = time.time()
         if pausing:
@@ -858,13 +868,13 @@ class DownloadManager(QObject):
         lang = info.get("lang", "tr")
         self._update_history_entry(
             req_id,
-            status=(("Duraklatıldı" if lang == "tr" else "Paused") if pausing
-                    else ("İndiriliyor" if lang == "tr" else "Downloading")))
+            status=((_t("downloads.paused", lang)) if pausing
+                    else (_t("downloads.downloading", lang))))
         self.update_progress(req_id)
 
     def _set_progress_text(self, req_id, data, popup, text):
         data["progress_text"] = text
-        popup.label.setText(f"{data['name']}\n{text}")
+        popup.set_status_text(text)
         self.progress_changed.emit(req_id)
 
     def update_progress(self, req_id):
@@ -878,7 +888,7 @@ class DownloadManager(QObject):
 
         if data.get("paused"):
             self._set_progress_text(req_id, data, popup,
-                                    "⏸ Duraklatıldı" if tr else "⏸ Paused")
+                                    "Duraklatıldı" if tr else "Paused")
             return
 
         received = request.receivedBytes()
@@ -913,18 +923,18 @@ class DownloadManager(QObject):
         S = QWebEngineDownloadRequest.DownloadState
 
         if state == S.DownloadCompleted:
-            status = "Tamamlandı" if lang == "tr" else "Completed"
+            status = _t("downloads.completed", lang)
         elif state == S.DownloadCancelled:
-            status = "İptal edildi" if lang == "tr" else "Cancelled"
+            status = _t("downloads.cancelled", lang)
         elif state == S.DownloadInterrupted:
-            status = "Başarısız" if lang == "tr" else "Failed"
+            status = _t("downloads.failed", lang)
         else:
             return
 
         # Bitti/iptal/hata: popup butona basılmasını BEKLEMEDEN hemen kapanır.
         # Önce aktif listeden çıkar, sonra geçmişi güncelle — böylece
         # İndirmeler penceresi yeniden çizilirken satırı iki kez göstermez.
-        popup.finish_and_close()
+        _finish_popup(popup)
         self._cleanup_active(req_id, close_popup=False)
         self._update_history_entry(req_id, status=status)
         self._restack()
@@ -941,5 +951,5 @@ class DownloadManager(QObject):
     def _cleanup_active(self, req_id, close_popup=True):
         if req_id in self.active_downloads:
             if close_popup:
-                self.active_downloads[req_id]["popup"].finish_and_close()
+                _finish_popup(self.active_downloads[req_id]["popup"])
             del self.active_downloads[req_id]

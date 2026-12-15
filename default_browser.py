@@ -35,6 +35,8 @@ import shutil
 import subprocess
 import sys
 
+from gem_browser.paths import log  # noqa: E402
+
 APP_NAME = "GEM Browser"
 
 # --------------------------------------------------------------- ortak ----
@@ -75,6 +77,7 @@ def is_default_browser() -> bool:
         elif sys.platform.startswith("win"):
             return _windows_is_default_browser()
     except Exception:
+        log.exception("Exception — beklenmeyen hata (sessizce yutuldu)")
         pass
     return False
 
@@ -169,6 +172,7 @@ def _linux_exec_candidates() -> list:
             with open(installed, "r", encoding="utf-8", errors="ignore") as f:
                 head = f.read(4096)
         except OSError:
+            log.exception("OSError — beklenmeyen hata (sessizce yutuldu)")
             head = ""
         # Sarmalayıcı bu paketi gösteriyorsa güvenilir; rastgele bir
         # "gem-browser" betiğini gösteriyorsa ele geçirme riski nedeniyle
@@ -212,6 +216,7 @@ def _linux_self_check(argv: list) -> bool:
             capture_output=True, timeout=30,
         )
     except Exception:
+        log.exception("Exception — beklenmeyen hata (sessizce yutuldu)")
         return False
     return result.returncode == 0
 
@@ -248,6 +253,7 @@ def _linux_write_desktop_file() -> None:
                 if f.read() == content:
                     return  # zaten güncel, hiçbir şey yapma
         except OSError:
+            log.exception("OSError — beklenmeyen hata (sessizce yutuldu)")
             pass  # dosya yok/okunamıyor → aşağıda yazılacak
         if fallback is None:
             fallback = content
@@ -281,6 +287,7 @@ def _linux_write_desktop_file() -> None:
         try:
             os.remove(tmp)
         except OSError:
+            log.exception("OSError — beklenmeyen hata (sessizce yutuldu)")
             pass
         raise
 
@@ -298,6 +305,7 @@ def _linux_refresh_mime_database() -> None:
     try:
         subprocess.run([exe, _LINUX_APP_DIR], capture_output=True, timeout=5)
     except Exception:
+        log.exception("Exception — beklenmeyen hata (sessizce yutuldu)")
         pass
 
 
@@ -322,6 +330,7 @@ def ensure_file_associations_registered() -> None:
         elif sys.platform.startswith("win"):
             _windows_register_once()
     except Exception:
+        log.exception("Exception — beklenmeyen hata (sessizce yutuldu)")
         pass
 
 
@@ -369,6 +378,7 @@ def _linux_set_default_browser() -> None:
         except DefaultBrowserError:
             raise
         except Exception:
+            log.exception("Exception — beklenmeyen hata (sessizce yutuldu)")
             pass  # doğrulama yapılamadıysa ayarı bozma
 
 
@@ -466,6 +476,7 @@ def _windows_register_once() -> None:
             if f.read().strip() == _WIN_REG_FLAG_VERSION:
                 return
     except OSError:
+        log.exception("OSError — beklenmeyen hata (sessizce yutuldu)")
         pass
 
     _windows_register()
@@ -474,6 +485,7 @@ def _windows_register_once() -> None:
         from gem_browser.paths import atomic_write_text
         atomic_write_text(flag, _WIN_REG_FLAG_VERSION)
     except Exception:
+        log.exception("Exception — beklenmeyen hata (sessizce yutuldu)")
         pass
 
 
@@ -509,4 +521,5 @@ def _windows_is_default_browser() -> bool:
             prog_id, _ = winreg.QueryValueEx(key, "ProgId")
             return prog_id == _WIN_PROG_ID
     except OSError:
+        log.exception("OSError — beklenmeyen hata (sessizce yutuldu)")
         return False

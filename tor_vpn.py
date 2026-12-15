@@ -52,6 +52,8 @@ import urllib.request
 from PyQt6.QtCore import QObject, QThread, pyqtSignal
 from PyQt6.QtNetwork import QNetworkProxy
 
+from gem_browser.paths import log  # noqa: E402
+
 
 def find_tor_binary() -> str:
     """Sistemde kurulu `tor` çalıştırılabilirini arar (Linux'ta paket
@@ -194,6 +196,7 @@ def urlopen_with_proxy(req, timeout: float = 30.0, context=None):
             proxy_host = app_proxy.hostName()
             proxy_port = int(app_proxy.port())
     except Exception:
+        log.exception("Exception — beklenmeyen hata (sessizce yutuldu)")
         proxy_host = ""
         proxy_port = 0
 
@@ -261,6 +264,7 @@ class _TorWorker(QObject):
                 **popen_kwargs,
             )
         except Exception as exc:
+            log.exception("Exception — beklenmeyen hata (sessizce yutuldu)")
             self.failed.emit(f"Tor başlatılamadı: {exc}")
             self._cleanup_process()
             self.stopped.emit()
@@ -279,6 +283,7 @@ class _TorWorker(QObject):
                     try:
                         pct = int(line.split("Bootstrapped")[1].split("%")[0].strip())
                     except (ValueError, IndexError):
+                        log.exception("IndexError, ValueError — beklenmeyen hata (sessizce yutuldu)")
                         pct = 0
                     self.progress.emit(pct)
                     if pct >= 100 and not already_connected:
@@ -300,8 +305,9 @@ class _TorWorker(QObject):
                     self.failed.emit(f"Tor devresi kurulamadı{detail}. Tor: {last_warning}")
                 else:
                     self.failed.emit(f"Tor devresi kurulamadı{detail}.")
-            elif code not in (None, 0):
-                # Bağlıyken süreç beklenmedik şekilde kapandı.
+            else:
+                # Bağlıyken süreç beklenmedik şekilde kapandı. Çıkış kodu 0
+                # olsa da (ör. dışarıdan SIGTERM) bağlantı kopmuştur.
                 self.failed.emit(f"Tor beklenmedik şekilde kapandı (kod {code}).")
 
         self.stopped.emit()
@@ -316,10 +322,12 @@ class _TorWorker(QObject):
                     self._process.terminate()
                     self._process.wait(timeout=5)
                 except Exception:
+                    log.exception("Exception — beklenmeyen hata (sessizce yutuldu)")
                     try:
                         self._process.kill()
                         self._process.wait(timeout=3)
                     except Exception:
+                        log.exception("Exception — beklenmeyen hata (sessizce yutuldu)")
                         pass
         if self._data_dir and os.path.isdir(self._data_dir):
             shutil.rmtree(self._data_dir, ignore_errors=True)
@@ -334,13 +342,14 @@ class _TorWorker(QObject):
             try:
                 self._process.terminate()
             except Exception:
+                log.exception("Exception — beklenmeyen hata (sessizce yutuldu)")
                 pass
 
 
 class TorVpnManager(QObject):
     """
-    window.py tarafından kullanılan, MainWindow başına bir tane olan
-    yönetici. Tor sürecinin thread yaşam döngüsünü sarmalar; UI tarafı
+    window.py tarafından kullanılan yönetici. Proxy uygulama geneli olduğu
+    için süreç başına TEK örnek vardır (bkz. shared_vpn_manager). Tor sürecinin thread yaşam döngüsünü sarmalar; UI tarafı
     sadece connect()/disconnect() çağırır ve status_changed/error
     sinyallerini dinler.
     """
@@ -464,3 +473,18 @@ class TorVpnManager(QObject):
         self.is_connected = False
         self._connecting = False
         self.status_changed.emit("disconnected", 0)
+
+
+_shared_manager = None
+
+
+def shared_vpn_manager() -> TorVpnManager:
+    """Tüm pencerelerin paylaştığı yönetici.
+
+    Pencere başına ayrı Tor süreci çalışıyordu; biri kapanınca uygulama
+    geneli proxy de kalkıyor ve diğer pencereler "bağlı" görünürken
+    doğrudan bağlanıyordu."""
+    global _shared_manager
+    if _shared_manager is None:
+        _shared_manager = TorVpnManager()
+    return _shared_manager

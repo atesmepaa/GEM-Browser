@@ -11,7 +11,8 @@ farkı gözetmez.
 
 Konum: adres çubuğunun hemen altı, sol kilit simgesinin hizası (Chrome
 izin baloncuğu gibi). Dikey modda sekme çubuğu gizliyken pencere köşesine
-düşer. Birden çok istek stack_index ile aşağı yığınlanır.
+düşer. Birden çok istek modern_popup'taki merkezî yığın tarafından
+aşağı doğru sıralanır.
 
 Davranış: NON-MODAL ve bloklamaz — kart yalnızca kendi dikdörtgeni
 üzerindeki tıklamaları alır; sayfada gezinme/tıklama/yazma kesilmez.
@@ -19,17 +20,14 @@ Sekme başka bir origin'e gezinirse bekleyen kartlar otomatik reddedilir
 (bkz. browser_tab._dismiss_stale_permission_popups).
 """
 
-from PyQt6.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QCheckBox,
-    QGraphicsDropShadowEffect
-)
-from PyQt6.QtCore import Qt, pyqtSignal
-from PyQt6.QtGui import QColor, QFont, QFontMetrics
+from PyQt6.QtWidgets import QCheckBox
+from PyQt6.QtCore import pyqtSignal
 from PyQt6.QtWebEngineCore import QWebEnginePage
 
-from gem_browser import theme as gem_theme
-
-UI_FONT_FAMILY = "Segoe UI"
+from gem_browser.i18n import t as _t  # noqa: E402
+from gem_browser.modern_popup import (
+    OverlayPopup, _popup_theme, _popup_accent,
+)
 
 _FEATURE_LABELS = {
     QWebEnginePage.Feature.Geolocation: {
@@ -82,190 +80,72 @@ def feature_label(feature, lang="tr") -> str:
     entry = _FEATURE_LABELS.get(feature)
     if entry:
         return entry.get(lang, entry["tr"])
-    return "bir izin istiyor" if lang == "tr" else "is requesting a permission"
+    return _t("permissions.is_requesting_a_permission", lang)
 
 
 def feature_icon(feature) -> str:
     return _FEATURE_ICONS.get(feature, "🔒")
 
 
-class PermissionPopup(QWidget):
+class PermissionPopup(OverlayPopup):
     """Tek bir izin isteğini gösteren, Chrome tarzı kompakt flyout.
 
-    Child overlay olarak çalışır; completed(bool) sinyali kullanıcının
-    kararını bildirir (True = İzin Ver). dismiss() dışarıdan reddetmek
-    için kullanılır (gezinti, suspend, temizlik akışları).
-    """
+    Görsel iskelet, konum, yığın ve animasyon modern_popup.OverlayPopup
+    tarafından yönetilir. `decided(bool)` sinyali kullanıcının kararını
+    bildirir (True = İzin Ver). dismiss() dışarıdan reddetmek için
+    kullanılır (gezinti, suspend, temizlik akışları)."""
 
-    completed = pyqtSignal(bool)  # granted
+    decided = pyqtSignal(bool)
 
-    def __init__(self, origin_host: str, feature, lang: str = "tr", parent=None, accent: str = None,
-                 remember: bool = True):
-        super().__init__(parent)
+    def __init__(self, origin_host: str, feature, lang: str = "tr", parent=None,
+                 accent: str = None, remember: bool = True):
         self.origin_host = origin_host or ""
         self.feature = feature
         self.lang = lang
-
-        # Child overlay: sayfanın ÜZERİNDE çizilmesi için saydam arka plan
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-
-        accent = accent or gem_theme.DEFAULT_ACCENT_DARK
-        accent_hover = gem_theme.lighten(accent)
-        accent_text = gem_theme.readable_text_color(accent)
-
-        icon_char = feature_icon(feature)
-        label_text = feature_label(feature, lang)
-        host = self.origin_host or ("bu site" if lang == "tr" else "this site")
-
-        # --- dinamik genişlik: içeriğe sığar, üst sınır 380px ---
-        origin_font = QFont(UI_FONT_FAMILY, 10)
-        origin_font.setBold(True)
-        origin_w = QFontMetrics(origin_font).horizontalAdvance(host)
-        self.setFixedWidth(max(260, min(origin_w + 34 + 24, 380)))
-
-        root = QVBoxLayout(self)
-        root.setContentsMargins(0, 0, 0, 0)
-
-        card = QWidget(self)
-        card.setObjectName("permCard")
-        root.addWidget(card)
-        # Tema: bu kart önceden paleti SERT KODLUYDU ve ui_theme'e hiç
-        # bakmıyordu — açık temada koyu bir kart açık arayüzün içinde
-        # beliriyordu. Diğer tüm pop-up'lar (modern_popup, url_suggestions)
-        # ayarlardan tema çözüyor.
-        is_light = False
-        try:
-            win = self.window() if hasattr(self, "window") else None
-            settings_obj = getattr(win, "settings", None)
-            current = getattr(settings_obj, "current", settings_obj)
-            if isinstance(current, dict):
-                is_light = (current.get("ui_theme") or "dark") == "light"
-        except Exception:
-            is_light = False
-        card_bg = "#ffffff" if is_light else "#242424"
-        card_border = "rgba(0, 0, 0, 0.12)" if is_light else "rgba(255, 255, 255, 0.10)"
-        text_col = "#1a1a1a" if is_light else "#ffffff"
-        muted_col = "#5f5f66" if is_light else "#b8b8c0"
-        btn_col = "#5f5f66" if is_light else "#b0b0b0"
-        btn_border = "rgba(0, 0, 0, 0.16)" if is_light else "rgba(255, 255, 255, 0.12)"
-        btn_hover = "rgba(0, 0, 0, 0.05)" if is_light else "rgba(255, 255, 255, 0.06)"
-        card.setStyleSheet(
-            f"QWidget#permCard {{ background-color: {card_bg}; border: 1px solid {card_border}; "
-            "border-radius: 12px; } "
-            f"QLabel {{ background: transparent; color: {text_col}; font-family: '{UI_FONT_FAMILY}'; }}"
-            "QLabel#permHost { font-size: 12px; font-weight: 600; } "
-            f"QLabel#permDesc {{ font-size: 12px; color: {muted_col}; }} "
-            "QLabel#permIcon { font-size: 16px; background: transparent; } "
-            f"QPushButton {{ background-color: transparent; color: {btn_col}; border: 1px solid {btn_border}; "
-            f"font-family: '{UI_FONT_FAMILY}'; font-size: 12px; font-weight: 500; "
-            "padding: 5px 14px; border-radius: 14px; } "
-            f"QPushButton:hover {{ background: {btn_hover}; color: {text_col}; }} "
-            "QPushButton#allowBtn { background-color: " + accent + "; color: " + accent_text + "; border: 1px solid " + accent + "; } "
-            "QPushButton#allowBtn:hover { background-color: " + accent_hover + "; border: 1px solid " + accent_hover + "; }"
-        )
-
-        content = QVBoxLayout(card)
-        content.setContentsMargins(12, 10, 12, 10)
-        content.setSpacing(6)
-
-        top_row = QHBoxLayout()
-        top_row.setSpacing(8)
-        icon_lbl = QLabel(icon_char)
-        icon_lbl.setObjectName("permIcon")
-        icon_lbl.setFixedSize(20, 20)
-        icon_lbl.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignHCenter)
-        top_row.addWidget(icon_lbl)
-
-        text_col = QVBoxLayout()
-        text_col.setSpacing(2)
-        host_lbl = QLabel(host)
-        host_lbl.setObjectName("permHost")
-        host_lbl.setWordWrap(True)
-        desc_lbl = QLabel(label_text)
-        desc_lbl.setObjectName("permDesc")
-        desc_lbl.setWordWrap(True)
-        text_col.addWidget(host_lbl)
-        text_col.addWidget(desc_lbl)
-        top_row.addLayout(text_col, 1)
-        content.addLayout(top_row)
-
-        # "Bu site için hatırla": işaretlenirse karar settings'e yazılır ve
-        # sonraki istekler sormadan uygulanır (incognito'da gizlenir).
-        self.remember_chk = None
         self.user_decided = False
+        self.remember_chk = None
+
+        extra = None
         if remember:
-            chk = QCheckBox("Bu site için hatırla" if lang == "tr" else "Remember for this site")
-            chk.setStyleSheet(
-                "QCheckBox { background: transparent; color: #9a9aa4; font-size: 11px; } "
-                "QCheckBox::indicator { width: 13px; height: 13px; border-radius: 3px; "
-                "border: 1px solid rgba(255, 255, 255, 0.25); background: transparent; } "
-                "QCheckBox::indicator:checked { background: #3daee9; border-color: #3daee9; }")
-            content.addWidget(chk)
+            chk = QCheckBox(
+                _t("permissions.remember_for_this_site", lang))
+            chk.setObjectName("popupRemember")
             self.remember_chk = chk
+            extra = chk
 
-        btn_row = QHBoxLayout()
-        btn_row.setSpacing(6)
-        btn_row.addStretch()
-        deny_btn = QPushButton("Reddet" if lang == "tr" else "Deny")
-        allow_btn = QPushButton("İzin Ver" if lang == "tr" else "Allow")
-        allow_btn.setObjectName("allowBtn")
-        deny_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        allow_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_row.addWidget(deny_btn)
-        btn_row.addWidget(allow_btn)
-        content.addLayout(btn_row)
+        host = self.origin_host or (_t("permissions.this_site", lang))
+        super().__init__(
+            parent,
+            host,
+            feature_label(feature, lang),
+            [(_t("permissions.deny", lang), "secondary"),
+             (_t("permissions.allow", lang), "primary")],
+            icon_glyph=feature_icon(feature),
+            theme=_popup_theme(parent),
+            accent=accent or _popup_accent(parent),
+            extra_widget=extra,
+            focusable=False,
+        )
+        self.deny_btn = self.card.button_for_role("secondary")
+        self.allow_btn = self.card.button_for_role("primary")
+        self.completed.connect(self._on_completed)
 
-        shadow = QGraphicsDropShadowEffect(card)
-        shadow.setBlurRadius(24)
-        shadow.setXOffset(0)
-        shadow.setYOffset(4)
-        shadow.setColor(QColor(0, 0, 0, 120))
-        card.setGraphicsEffect(shadow)
-
-        self.deny_btn = deny_btn
-        self.allow_btn = allow_btn
-        deny_btn.clicked.connect(self._on_deny_clicked)
-        allow_btn.clicked.connect(self._on_allow_clicked)
-
-    def position_at_url_bar(self, anchor_widget, stack_index: int = 0):
-        """Adres çubuğunun hemen altına, sol kilit simgesinin altına
-        hizalar. Child overlay olduğu için konum ANA PENCERE
-        koordinatlarındadır — Wayland dahil her yerde birebir çalışır."""
-        self.adjustSize()
-        parent = self.parentWidget()
-        if anchor_widget is not None and parent is not None:
-            tl = anchor_widget.mapTo(parent, anchor_widget.rect().topLeft())
-            bl = anchor_widget.mapTo(parent, anchor_widget.rect().bottomLeft())
-            x = tl.x() + 34  # adres çubuğunun sol simgesinin altı
-            y = bl.y() + 6 + stack_index * (self.height() + 8)
+    def _on_completed(self, role):
+        if role == "primary":
+            self.user_decided = True
+            self.decided.emit(True)
+        elif role == "secondary":
+            self.user_decided = True
+            self.decided.emit(False)
         else:
-            x, y = 40, 96
-        self.move(x, y)
-
-    def show_at(self, anchor_widget, stack_index: int = 0):
-        """Konumlandır + göster + sayfa içeriğinin üstüne taşı."""
-        self.position_at_url_bar(anchor_widget, stack_index)
-        self.show()
-        self.raise_()
-
-    def _on_allow_clicked(self):
-        # Kullanıcı bilinçli karar verdi: "hatırla" yalnızca bu durumda geçerli
-        self.user_decided = True
-        self.accept()
-
-    def _on_deny_clicked(self):
-        self.user_decided = True
-        self.reject()
+            self.decided.emit(False)
 
     def accept(self):
-        self.completed.emit(True)
-        self.hide()
-        self.deleteLater()
+        self.user_decided = True
+        self.complete("primary")
 
     def reject(self):
-        self.completed.emit(False)
-        self.hide()
-        self.deleteLater()
+        self.complete("dismissed")
 
     def dismiss(self):
         """Dışarıdan reddetme (gezinti, suspend, sekme kapanışı)."""

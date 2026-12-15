@@ -36,6 +36,9 @@ from PyQt6.QtGui import QColor
 
 from gem_browser import icons as gem_icons
 from gem_browser import theme as gem_theme
+from gem_browser.styles import palette as _palette
+
+from gem_browser.paths import log  # noqa: E402
 
 MAX_LOCAL_SUGGESTIONS = 4
 MAX_REMOTE_SUGGESTIONS = 4
@@ -43,6 +46,27 @@ DEBOUNCE_MS = 150
 _SUGGEST_ENDPOINTS = {
     "brave": "https://search.brave.com/api/suggest?q=",
     "duckduckgo": "https://duckduckgo.com/ac/?q=",
+    # Google'ın herkese açık öneri ucu. AYARLARDA KULLANILAN HER MOTOR
+    # İÇİN UÇ NOKTASI OLMAK ZORUNDA: `suggest_url_for()` boş string
+    # döndürürse `_fire_request` erkenden çıkıyor ve uzak öneri HİÇ
+    # istenmiyor. Kullanıcı da bunu "öneri özelliği bozuk" sanıyor —
+    # oysa motoru Google seçmiş olmak tek başına yeterli bir açıklamayla
+    # tüm öneri hattını susturuyordu (düzeltildi: yalnız geçmiş/favoriler
+    # görünüyordu). Canlı doğrulandı: cevap OpenSearch biçiminde
+    # ["sorgu", ["oneri1", ...]] ve _extract_suggestions bunu zaten
+    # ayrıştırıyor.
+    "google": "https://suggestqueries.google.com/complete/search?client=firefox&q=",
+    # Başka bir motorun ucuna BİLEREK yönlendirme yapılmıyor. Modülün
+    # gizlilik notu bunu bilerek kaldırmıştı: kullanıcı Google'da arama
+    # yaparken yazdığı her harfi Brave'e göndermek, seçmediği bir üçüncü
+    # tarafa sızıntı demek. Ucuz "çözüm" bu yüzden yanlış.
+    #
+    # startpage: herkese açık JSON öneri ucu YOK (suggestions yolu boş
+    # yanıt veriyor, arama sayfası anti-bot duvarının arkasında), bu yüzden
+    # uç noktası da eklenmedi. custom: kullanıcının kendi URL'inde bir
+    # öneri API'si olması beklenemez. Bu iki motor için uzak öneri yoktur
+    # ve durum kullanıcıya AÇIKÇA söylenir (bkz. window.py
+    # _render_suggestions).
 }
 
 
@@ -71,25 +95,31 @@ def _popup_colors(theme: str, accent: str = None) -> dict:
     birincil satır tint'i, satır ikonları) kullanıcının Ayarlar'dan
     seçtiği vurgu renginden TÜRETİLİR — accent verilmezse temanın
     varsayılanına düşer."""
-    accent = accent or gem_theme.default_accent_for_theme(theme)
-    if theme == "light":
-        return {
-            "bg": "#ffffff", "border": "rgba(0, 0, 0, 0.08)", "text": "#1a1a1a",
-            "muted": "#707070", "hover": "rgba(0, 0, 0, 0.05)",
-            "sel": gem_theme.to_rgba(accent, 0.14),
-            "sel_strong": gem_theme.to_rgba(accent, 0.24),
-            "accent": accent,
-        }
-    return {
-        "bg": "#242424", "border": "rgba(255, 255, 255, 0.08)", "text": "#ffffff",
-        "muted": "#909090", "hover": "rgba(255, 255, 255, 0.06)",
-        "sel": gem_theme.to_rgba(accent, 0.20),
-        "sel_strong": gem_theme.to_rgba(accent, 0.40),
-        "accent": accent,
-    }
+    pal = _palette(theme)
+    return {"bg": pal["raised"], "border": pal["border"], "text": pal["text"],
+            "muted": pal["text_muted"], "hover": pal["surface"], "sel": pal["surface_hover"],
+            "accent": accent or gem_theme.default_accent_for_theme(theme)}
 
 
 # ---------------------------------------------------------------- yerel ----
+
+def _prepare_suggest_request(req) -> None:
+    """Öneri isteğini hazırlar: yönlendirmeler ELLE izlenir.
+
+    SÜRÜM UYUMLULUĞU: PyQt6'nın yeni sürümlerinde enum üyesi
+    "ManualRedirectPolicy" olarak adlandırıldı; eski adı
+    ("ManualRedirectAttribute") kullanılırsa AttributeError oluşuyor ve bu
+    slot HER tuş vuruşunda çalıştığı için adres çubuğu önerileri tüm
+    uygulamayı çökertiyordu. Ad yoksa öznitelik hiç ayarlanmaz.
+    """
+    req.setRawHeader(b"User-Agent", b"Mozilla/5.0 (X11; Linux x86_64) GEM-Browser/1.0")
+    req.setRawHeader(b"Accept", b"application/json")
+    manual = getattr(QNetworkRequest.RedirectPolicy, "ManualRedirectPolicy", None)
+    if manual is None:
+        manual = getattr(QNetworkRequest.RedirectPolicy, "ManualRedirectAttribute", None)
+    if manual is not None:
+        req.setAttribute(QNetworkRequest.Attribute.RedirectPolicyAttribute, manual)
+
 
 def gather_local_suggestions(text: str, bookmarks: list, history: list) -> list:
     """
@@ -105,6 +135,13 @@ def gather_local_suggestions(text: str, bookmarks: list, history: list) -> list:
     seen_urls = set()
 
     for bm in bookmarks:
+        # Bozuk/eskiden kalma favori girdisi (dict olmayan öge) listeyi
+        # DÖNGÜSÜZ kırmazdı: `bm.get(...)` AttributeError veriyordu ve bu
+        # fonksiyon adres çubuğunun her tuş vuruşunda çağrıldığı için tek
+        # bozuk kayıt tüm öneri sistemini kilitliyordu. Defter, JSON'dan
+        # okunduğu için bu düşük olasılıklı ama maliyeti sıfır olan savunma.
+        if not isinstance(bm, dict):
+            continue
         name = bm.get("name") if isinstance(bm.get("name"), str) else ""
         url = bm.get("url") if isinstance(bm.get("url"), str) else ""
         if text_l in name.lower() or text_l in url.lower():
@@ -171,11 +208,13 @@ class RemoteSuggester(QObject):
         try:
             reply.finished.disconnect()
         except (TypeError, RuntimeError):
+            log.debug("RuntimeError, TypeError — beklenen durum (sessizce yutuldu)", exc_info=True)
             pass
         try:
             reply.abort()
             reply.deleteLater()
         except RuntimeError:
+            log.debug("RuntimeError — beklenen durum (sessizce yutuldu)", exc_info=True)
             pass
 
     def cancel(self):
@@ -199,9 +238,7 @@ class RemoteSuggester(QObject):
         req = QNetworkRequest(QUrl(endpoint + encoded))
         req.setRawHeader(b"User-Agent", b"Mozilla/5.0 (X11; Linux x86_64) GEM-Browser/1.0")
         req.setRawHeader(b"Accept", b"application/json")
-        req.setAttribute(
-            QNetworkRequest.Attribute.RedirectPolicyAttribute,
-            QNetworkRequest.RedirectPolicy.ManualRedirectAttribute)
+        _prepare_suggest_request(req)
         req.setTransferTimeout(5000)
         reply = self._manager.get(req)
         self._reply = reply
@@ -230,9 +267,7 @@ class RemoteSuggester(QObject):
                 follow = QNetworkRequest(target)
                 follow.setRawHeader(b"User-Agent", b"Mozilla/5.0 (X11; Linux x86_64) GEM-Browser/1.0")
                 follow.setRawHeader(b"Accept", b"application/json")
-                follow.setAttribute(
-                    QNetworkRequest.Attribute.RedirectPolicyAttribute,
-                    QNetworkRequest.RedirectPolicy.ManualRedirectAttribute)
+                _prepare_suggest_request(follow)
                 follow.setTransferTimeout(5000)
                 new_reply = self._manager.get(follow)
                 self._reply = new_reply
@@ -249,6 +284,7 @@ class RemoteSuggester(QObject):
             else:
                 self.suggestions_ready.emit(query, [])
         except Exception:
+            log.exception("Exception — beklenmeyen hata (sessizce yutuldu)")
             self.suggestions_ready.emit(query, [])
         finally:
             reply.deleteLater()
@@ -256,8 +292,7 @@ class RemoteSuggester(QObject):
 
 # --------------------------------------------------------------- arayüz ---
 
-_KIND_ICON_NAME = {"bookmark": "star", "history": "history", "search": "search"}
-_KIND_ICON_ACCENTED = {"bookmark": True, "history": False, "search": False}
+_KIND_ICON_NAME = {"bookmark": "star-outline", "history": "history", "search": "search"}
 
 
 def _highlight_match(text: str, query: str) -> str:
@@ -306,16 +341,14 @@ class _SuggestRow(QWidget):
     def _restyle(self):
         colors = self._popup._colors
         if self._selected:
-            bg = colors["sel_strong"]
+            bg = colors["sel"]
         elif self._hovered:
             bg = colors["hover"]
-        elif self._is_primary:
-            bg = colors["sel"]
         else:
             bg = "transparent"
         self.setStyleSheet(
             f"QWidget#{self.objectName()} {{ background-color: {bg}; "
-            "border-radius: 8px; }"
+            "border-radius: 6px; }"
         )
 
     def enterEvent(self, event):
@@ -355,16 +388,15 @@ class SuggestionPopup(QWidget):
             QFrame#suggestCard {{
                 background-color: {self._colors['bg']};
                 border: 1px solid {self._colors['border']};
-                border-radius: 14px;
+                border-radius: 10px;
             }}
-            QListWidget {{ background: transparent; border: none; outline: none; padding: 4px 0px; }}
+            QListWidget {{ background: transparent; border: none; outline: none; padding: 0px; }}
             QListWidget::item {{ border: none; margin: 0px; padding: 0px; }}
-            QListWidget::item:hover {{ background-color: {self._colors['hover']}; }}
-            QListWidget::item:selected {{ background-color: {self._colors['sel']}; }}
+            QListWidget::item:hover, QListWidget::item:selected {{ background: transparent; }}
         """)
 
         card_layout = QVBoxLayout(card)
-        card_layout.setContentsMargins(0, 4, 0, 4)
+        card_layout.setContentsMargins(5, 5, 5, 5)
 
         self.list_widget = QListWidget(card)
         self.list_widget.setFocusPolicy(Qt.FocusPolicy.NoFocus)
@@ -377,17 +409,16 @@ class SuggestionPopup(QWidget):
         card_layout.addWidget(self.list_widget)
 
         shadow = QGraphicsDropShadowEffect(card)
-        shadow.setBlurRadius(28)
+        shadow.setBlurRadius(24)
         shadow.setXOffset(0)
         shadow.setYOffset(6)
-        shadow.setColor(QColor(0, 0, 0, 130))
+        shadow.setColor(QColor(0, 0, 0, 110 if theme == "dark" else 50))
         card.setGraphicsEffect(shadow)
 
     def _kind_icon_pixmap(self, kind: str, primary: bool):
         colors = self._colors
         name = _KIND_ICON_NAME.get(kind, "search")
-        accented = primary or _KIND_ICON_ACCENTED.get(kind, False)
-        color = colors["accent"] if accented else colors["muted"]
+        color = colors["muted"]
         return gem_icons.get_icon(name, color, size=16).pixmap(QSize(16, 16))
 
     def set_entries(self, entries: list, query: str = ""):
@@ -437,6 +468,12 @@ class SuggestionPopup(QWidget):
             if e.get("subtitle") and e["kind"] != "search":
                 elided_sub = _elide(e["subtitle"], sub_font, avail_text_w)
                 sub_lbl = QLabel(elided_sub)
+                # Başlık _highlight_match() ile HTML kaçışından geçiriliyor;
+                # altyazı ise ham metin olarak konuyordu ve QLabel varsayılan
+                # olarak AutoText kullandığı için "<b>" gibi bir dizgeyi
+                # ETİKET olarak yorumluyordu. Altyazı hiçbir zaman zengin
+                # metin olmamalı: düz metin olarak sabitleniyor.
+                sub_lbl.setTextFormat(Qt.TextFormat.PlainText)
                 sub_lbl.setWordWrap(False)
                 sub_lbl.setStyleSheet(f"color: {colors['muted']}; font-size: 11px; background: transparent;")
                 text_col.addWidget(sub_lbl)
@@ -462,6 +499,7 @@ class SuggestionPopup(QWidget):
             try:
                 total_h += self.list_widget.sizeHintForRow(i)
             except RuntimeError:
+                log.debug("RuntimeError — beklenen durum (sessizce yutuldu)", exc_info=True)
                 break
         if self.list_widget.count():
             total_h = min(total_h, 360)
@@ -478,6 +516,7 @@ class SuggestionPopup(QWidget):
             try:
                 row.set_selected(i == index)
             except RuntimeError:
+                log.debug("RuntimeError — beklenen durum (sessizce yutuldu)", exc_info=True)
                 continue
 
     def _on_item_clicked(self, item):

@@ -14,7 +14,7 @@ import json
 import os
 import time
 
-from gem_browser.paths import config_path, secure_chmod
+from gem_browser.paths import config_path, secure_chmod, log
 
 HISTORY_FILE = config_path("gem_history.json")
 
@@ -43,6 +43,7 @@ def load_history() -> list:
                     return [e for e in data
                             if isinstance(e, dict) and isinstance(e.get("url"), str) and e["url"]]
         except Exception:
+            log.exception("Exception — beklenmeyen hata (sessizce yutuldu)")
             pass
     return []
 
@@ -99,6 +100,7 @@ def save_history(entries: list) -> None:
         atomic_write_text(HISTORY_FILE, json.dumps(to_write, indent=2, ensure_ascii=False))
         secure_chmod(HISTORY_FILE)
     except Exception:
+        log.exception("Exception — beklenmeyen hata (sessizce yutuldu)")
         pass
 
 
@@ -124,6 +126,20 @@ def add_entry(entries: list, url: str, title: str = "", save: bool = True) -> li
     if save:
         save_history(entries)
     return entries
+
+
+def import_entries(entries: list) -> tuple:
+    """Başka tarayıcının geçmişini ekler: (yeni kayıt sayısı, güncel liste).
+
+    Bu oturumda geçmiş temizlendiyse save_history eski tarihli kayıtları eler;
+    kullanıcı onları şimdi BİLEREK getirdiği için damga sıfırlanır. Çağıran,
+    açık pencerelerin listesini dönen listeyle değiştirmelidir."""
+    global _CLEARED_AT
+    known = {e["url"] for e in load_history()}
+    _CLEARED_AT = 0.0
+    save_history(entries)
+    merged = load_history()
+    return sum(1 for e in merged if e["url"] not in known), merged
 
 
 def clear_history() -> list:

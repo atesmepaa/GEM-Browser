@@ -10,8 +10,10 @@ from cryptography.fernet import Fernet, InvalidToken
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 
-from PyQt6.QtWidgets import QDialog, QVBoxLayout, QHBoxLayout, QPushButton, QLineEdit, QLabel
-from gem_browser.paths import config_path, secure_chmod
+from PyQt6.QtWidgets import QVBoxLayout, QLineEdit, QLabel, QWidget
+from gem_browser.i18n import t as _t  # noqa: E402
+from gem_browser.paths import config_path, secure_chmod, log
+from gem_browser.modern_popup import ModernPopup, _popup_theme, _popup_accent
 
 DB_FILE = config_path("gem_passwords.db")
 # Şifreleme anahtarının kendisi ARTIK diske yazılmıyor (eskiden DB ile aynı
@@ -59,12 +61,14 @@ def _db_has_entries() -> bool:
     except Exception:
         # Tablo yoksa/bozuksa "kayıt yok" say: kullanıcıya meta uyarısı
         # yerine normal ilk-kurulum akışı gösterilsin.
+        log.exception("Exception — beklenmeyen hata (sessizce yutuldu)")
         return False
     finally:
         if conn is not None:
             try:
                 conn.close()
             except Exception:
+                log.exception("Exception — beklenmeyen hata (sessizce yutuldu)")
                 pass
 
 
@@ -107,6 +111,7 @@ def verify_master_password(master_password: str) -> bool:
         cipher.decrypt(base64.b64decode(meta["check"]))
         return True
     except Exception:
+        log.exception("Exception — beklenmeyen hata (sessizce yutuldu)")
         return False
 
 
@@ -194,6 +199,7 @@ class PasswordVault:
             try:
                 conn.close()
             except Exception:
+                log.exception("Exception — beklenmeyen hata (sessizce yutuldu)")
                 pass
             self.conn = None
             self.cursor = None
@@ -203,6 +209,7 @@ class PasswordVault:
             decrypted_pwd = self.cipher.decrypt(row[3].encode()).decode()
         except Exception:
             # bozuk/eski kayıt: satırı düşürmek yerine maskeli göster
+            log.exception("Exception — beklenmeyen hata (sessizce yutuldu)")
             decrypted_pwd = "Error"
         return {"id": row[0], "site": row[1], "username": row[2], "password": decrypted_pwd}
 
@@ -308,94 +315,104 @@ class PasswordVault:
         return None
 
 
-class MasterPasswordDialog(QDialog):
+class MasterPasswordDialog(ModernPopup):
     """
     Kasa ilk kez oluşturuluyorsa yeni bir ana parola belirlemeyi, zaten
     varsa kilidini açmak için parolayı sormayı sağlar. Girilen parola hiçbir
     yere yazılmaz; sadece anahtar türetmek için anlık olarak kullanılır.
+    Görsel iskelet diğer pop-up'larla aynıdır (modern_popup.ModernPopup).
     """
 
     def __init__(self, mode="unlock", lang="tr", parent=None):
-        super().__init__(parent)
         self.mode = mode
         self.lang = lang
         self._password = ""
         create = mode == "create"
 
         if create:
-            title = "Ana Parola Oluştur" if lang == "tr" else "Create Master Password"
-        else:
-            title = "Ana Parola" if lang == "tr" else "Master Password"
-        self.setWindowTitle(title)
-        self.setStyleSheet(
-            "QDialog { background-color: #1a1a1a; color: #ffffff; } "
-            "QLineEdit { background-color: #242424; color: #ffffff; border: 1px solid #333333; border-radius: 4px; padding: 6px; } "
-            "QPushButton { background-color: #2a2a2a; color: #ffffff; border: 1px solid #333333; padding: 6px 12px; border-radius: 4px; } "
-            "QPushButton:hover { background-color: #3b3b3b; border: 1px solid #3daee9; } "
-            "QLabel { color: #d4d4d4; }"
-        )
-
-        layout = QVBoxLayout(self)
-
-        if create:
+            title = _t("password_manager.create_master_password", lang)
             info = ("Şifre yöneticinizi korumak için bir ana parola belirleyin.\n"
                     "Bu parolayı unutursanız kayıtlı şifreleriniz kurtarılamaz.") if lang == "tr" else \
                    ("Set a master password to protect your password manager.\n"
                     "If you forget it, saved passwords cannot be recovered.")
+            icon = "🔐"
         else:
+            title = _t("password_manager.master_password", lang)
             info = "Şifre yöneticisinin kilidini açmak için ana parolanızı girin:" if lang == "tr" \
                 else "Enter your master password to unlock the password manager:"
-        info_lbl = QLabel(info)
-        info_lbl.setWordWrap(True)
-        layout.addWidget(info_lbl)
+            icon = "🔒"
+
+        form = QWidget()
+        form_layout = QVBoxLayout(form)
+        form_layout.setContentsMargins(0, 0, 0, 0)
+        form_layout.setSpacing(8)
 
         self.pwd_input = QLineEdit()
         self.pwd_input.setEchoMode(QLineEdit.EchoMode.Password)
-        self.pwd_input.setPlaceholderText("Ana Parola" if lang == "tr" else "Master Password")
-        layout.addWidget(self.pwd_input)
+        self.pwd_input.setPlaceholderText(_t("password_manager.master_password", lang))
+        form_layout.addWidget(self.pwd_input)
 
         self.confirm_input = None
         if create:
             self.confirm_input = QLineEdit()
             self.confirm_input.setEchoMode(QLineEdit.EchoMode.Password)
-            self.confirm_input.setPlaceholderText("Parolayı Onayla" if lang == "tr" else "Confirm Password")
-            layout.addWidget(self.confirm_input)
+            self.confirm_input.setPlaceholderText(
+                _t("password_manager.confirm_password", lang))
+            form_layout.addWidget(self.confirm_input)
 
         self.error_lbl = QLabel("")
-        self.error_lbl.setStyleSheet("color: #ff5555;")
+        self.error_lbl.setStyleSheet("color: #e5484d; background: transparent;")
         self.error_lbl.setWordWrap(True)
-        layout.addWidget(self.error_lbl)
+        self.error_lbl.hide()
+        form_layout.addWidget(self.error_lbl)
 
-        btn_row = QHBoxLayout()
         if create:
-            ok_text = "Oluştur" if lang == "tr" else "Create"
+            ok_text = _t("password_manager.create", lang)
         else:
-            ok_text = "Aç" if lang == "tr" else "Unlock"
-        ok_btn = QPushButton(ok_text)
-        ok_btn.clicked.connect(self._on_accept)
-        cancel_btn = QPushButton("İptal" if lang == "tr" else "Cancel")
-        cancel_btn.clicked.connect(self.reject)
-        btn_row.addWidget(ok_btn)
-        btn_row.addWidget(cancel_btn)
-        layout.addLayout(btn_row)
+            ok_text = _t("password_manager.unlock", lang)
 
+        super().__init__(
+            parent, title, info,
+            [(_t("tab_widgets.cancel", lang), "secondary"),
+             (ok_text, "primary")],
+            icon_glyph=icon,
+            theme=_popup_theme(parent),
+            accent=_popup_accent(parent),
+            extra_widget=form,
+        )
+        self.setWindowTitle(title)
         self.pwd_input.returnPressed.connect(self._on_accept)
+        if self.confirm_input is not None:
+            self.confirm_input.returnPressed.connect(self._on_accept)
+        self.pwd_input.setFocus()
+
+    def _on_button(self, role):
+        if role == "secondary":
+            self.reject()
+            return
+        self._on_accept()
 
     def _on_accept(self):
         pwd = self.pwd_input.text()
         if not pwd:
-            self.error_lbl.setText("Parola boş olamaz." if self.lang == "tr" else "Password cannot be empty.")
+            self._show_error(_t("password_manager.password_cannot_be_empty", self.lang))
             return
         if self.mode == "create":
             if len(pwd) < 6:
-                self.error_lbl.setText(
-                    "Parola en az 6 karakter olmalı." if self.lang == "tr" else "Password must be at least 6 characters.")
+                self._show_error(
+                    _t("password_manager.password_must_be_at_least_6_characters", self.lang))
                 return
             if pwd != self.confirm_input.text():
-                self.error_lbl.setText("Parolalar eşleşmiyor." if self.lang == "tr" else "Passwords do not match.")
+                self._show_error(_t("password_manager.passwords_do_not_match", self.lang))
                 return
+        self.error_lbl.hide()
         self._password = pwd
         self.accept()
+
+    def _show_error(self, text):
+        self.error_lbl.setText(text)
+        self.error_lbl.show()
+        self.adjustSize()
 
     def get_password(self) -> str:
         return self._password

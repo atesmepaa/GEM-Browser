@@ -20,7 +20,7 @@ import urllib.request
 
 import certifi
 
-from gem_browser.paths import config_path, secure_chmod
+from gem_browser.paths import config_path, secure_chmod, log
 from gem_browser.tor_vpn import urlopen_with_proxy
 
 # StevenBlack/hosts: MIT lisanslı, düzenli güncellenen, ~80.000 domain
@@ -131,6 +131,7 @@ def update_blocklist(source_url: str = SOURCE_URL) -> int:
                 try:
                     os.remove(tmp_path)
                 except OSError:
+                    log.exception("OSError — beklenmeyen hata (sessizce yutuldu)")
                     pass
         secure_chmod(CACHE_FILE, 0o600)
 
@@ -156,6 +157,7 @@ def load_cached_domains():
         with open(CACHE_FILE, "r", encoding="utf-8") as f:
             return {line.strip() for line in f if line.strip()}
     except OSError:
+        log.exception("OSError — beklenmeyen hata (sessizce yutuldu)")
         return None
 
 
@@ -166,6 +168,7 @@ def get_meta():
         with open(META_FILE, "r", encoding="utf-8") as f:
             return json.load(f)
     except (OSError, json.JSONDecodeError):
+        log.exception("OSError — beklenmeyen hata (sessizce yutuldu)")
         return None
 
 

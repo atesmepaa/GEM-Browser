@@ -17,6 +17,54 @@ if _PKG_PARENT not in sys.path:
     sys.path.insert(0, _PKG_PARENT)
 
 
+# --- Günlük + faulthandler (HER ŞEYDEN ÖNCE) ---------------------------
+# Bu blok PyQt6 importlarından, Chromium bayrak hesaplamasından ve
+# `--gem-self-check` çıkışından ÖNCE gelir. Sıralamanın nedeni:
+#
+#   * QtWebEngine yerel kütüphaneleri yükler ve initialize edilirken
+#     SEGV/ABORT verebilir. Python istisna zinciri bunu YAKALAMAZ —
+#     faulthandler'in C++ sinyal işleyicisi yakalar. Ne kadar erken
+#     açılırsa o kadar çok çökme izi yakalanır.
+#   * Aşağıdaki herhangi bir import'un patlaması günlüğe düşmeli;
+#     loglama bu yüzden modül enjekte edildikten hemen sonra kurulur.
+#
+# paths.py bilerek TADRİM ALAN modül: yalnızca os + logging içe aktarır,
+# Qt'ye veya başka gem_browser modüllerine bağımlılığı yoktur.
+from gem_browser.paths import (          # noqa: E402
+    log,
+    log_startup_banner,
+    open_log_file,
+    setup_logging,
+)
+
+# Faulthandler dosyası süreç ömrü boyunca AÇIK kalmalı; kapatılırsa
+# sonraki çökmeler kaydedilmez. Modül seviyesinde referansta tutulur.
+_faulthandler_file = None
+
+try:
+    setup_logging()
+except Exception:                        # noqa: BLE001 - log kurulamazsa da devam et
+    log.exception("Exception — beklenmeyen hata (sessizce yutuldu)")
+    pass
+
+try:
+    import faulthandler
+    _faulthandler_file = open_log_file()
+    if _faulthandler_file is not None:
+        # all_threads=True: asılı kalmış bir iş parçacığındaki çökmede
+        # tüm yığınlar yazılır, yoksa yalnız çöken parçacık görünür.
+        faulthandler.enable(file=_faulthandler_file, all_threads=True)
+    else:
+        # Dosya açılamadıysa en azından stderr'a yaz (masaüstünden
+        # başlatıldığında görünmez ama konsoldan çalıştırılınca işe yarar).
+        faulthandler.enable()
+except Exception:                        # noqa: BLE001
+    log.exception("Exception — beklenmeyen hata (sessizce yutuldu)")
+    _faulthandler_file = None
+
+log_startup_banner()
+
+
 # --- Kurulum doğrulama (PENCERE AÇMAZ) ---------------------------------
 # .desktop dosyasının Exec satırı, dosya yöneticisinin "Birlikte Aç"
 # akışında çalıştırdığı komuttur. O komut sessizce başarısız olursa
@@ -31,7 +79,13 @@ if _PKG_PARENT not in sys.path:
 if "--gem-self-check" in sys.argv[1:2]:
     try:
         from gem_browser.settings import BrowserSettings  # noqa: F401
-    except Exception:
+    except Exception:                                        # noqa: BLE001
+        try:
+            from gem_browser.paths import log as _log
+            _log.exception("kendi kendine deneme basarisiz")
+        except Exception:                                    # noqa: BLE001
+            log.exception("Exception — beklenmeyen hata (sessizce yutuldu)")
+            pass
         sys.exit(1)
     sys.exit(0)
 
@@ -113,30 +167,22 @@ if _startup_settings.current.get("media_autoplay", False):
     chromium_flags.append("--autoplay-policy=no-user-gesture-required")
 
 # --- DRM (Widevine): CDM varsa QtWebEngine'e bildir ---
-def _find_widevine_cdm():
-    """Sistemdeki olası Widevine CDM kütüphanelerini tarar (Chrome/Chromium
-    standart konumları + uygulama yapılandırma dizini). Bulunursa yol,
-    bulunamazsa None döner."""
-    import glob
-    patterns = (
-        "/usr/lib/chromium/libwidevinecdm.so",
-        "/usr/lib/chromium-browser/libwidevinecdm.so",
-        "/opt/google/chrome/libwidevinecdm.so",
-        "/usr/lib/qt6/libexec/libwidevinecdm.so",
-        "/usr/lib/widevine/libwidevinecdm.so",
-        os.path.join(config_path("widevine"), "libwidevinecdm.so"),
-    )
-    for pattern in patterns:
-        hits = sorted(glob.glob(pattern))
-        if hits:
-            return hits[0]
-    return None
+# NOT: Bu iş ESKİDEN dar bir sabit yol listesiyle yapılıyordu ve gerçek
+# sistemlerde neredeyse hiçbir zaman CDM bulamıyordu: bulamadığında da
+# HİÇBİR HATA VERMEDİĞİ için "DRM çalışmıyor" sessizce bir ayar
+# problemi sanılıyordu. Ayrıca bulduğu dosyanın OKUNABİLİR olduğunu
+# doğrulamıyordu (root'a ait 0700 bir CDM seçilebiliyordu) ve
+# --widevine-path'a dosya yerine DİZİN veriyordu.
+#
+# gem_browser/widevine.py: gerçek konumları tarar, erişilebilirliği
+# (dosya + dizin geçilebilirliği) doğrular, boşluk içeren yolları
+# kullanıcı dizinine yerleştirir (bayraklar boşlukla ayrılır!) ve
+# neden bulunamadığını raporlar.
+from gem_browser import widevine as gem_widevine
 
-_widevine_cdm = _find_widevine_cdm()
-if _widevine_cdm:
-    # CDM kütüphanesinin bulunduğu dizini Chromium'a bildir — QtWebEngine
-    # Widevine'ı buradan yükler (DRM içerik: Netflix/Spotify/Disney+ tarzı).
-    chromium_flags.append(f"--widevine-path={os.path.dirname(_widevine_cdm)}")
+_cdm_result, _cdm_dir = gem_widevine.resolve_and_stage()
+if _cdm_dir:
+    chromium_flags.append(f"--widevine-path={_cdm_dir}")
 
 # Eğer listemizde flag varsa bunları işletim sistemine bildir.
 # Mevcut değer DEĞİŞTİRİLMEZ, EKLENİR: dağıtım/AppImage sarmalayıcısı ya da
@@ -147,6 +193,9 @@ if chromium_flags:
     _existing_flags = os.environ.get("QTWEBENGINE_CHROMIUM_FLAGS", "").strip()
     os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = (
         (_existing_flags + " ") if _existing_flags else "") + " ".join(chromium_flags)
+
+from gem_browser.spellcheck import prepare_environment as _prepare_spellcheck
+_prepare_spellcheck()
 
 from PyQt6.QtWidgets import QApplication
 from PyQt6.QtCore import QUrl
@@ -189,6 +238,7 @@ def _local_file_path(text: str) -> str:
         if os.path.exists(local):
             return os.path.abspath(local)
     except OSError:
+        log.exception("OSError — beklenmeyen hata (sessizce yutuldu)")
         return ""
     return ""
 
@@ -216,6 +266,7 @@ def _forward_to_running_instance(url_text: str) -> bool:
                 if sock.state() == QLocalSocket.LocalSocketState.ConnectedState:
                     sock.waitForDisconnected(500)
             except Exception:
+                log.exception("Exception — beklenmeyen hata (sessizce yutuldu)")
                 pass  # gönderim başarısız olsa bile süreç YALNIZCA
                   # bu dosyayı açmaya çalışıyordu; çıkması yine de doğru.
             return True
@@ -282,7 +333,8 @@ def _start_instance_server(app: QApplication) -> bool:
                 # gezinmek yerine iç PDF.js görüntüleyicisinde açılır.
                 win._open_local_path(local, tab=win.add_new_tab(QUrl("about:blank")))
             else:
-                win.add_new_tab(resolve_url(text))
+                win.add_new_tab(resolve_url(
+                    text, https_only=bool(win.settings.current.get("https_only"))))
         win.show()
         win.raise_()
         win.activateWindow()
@@ -358,7 +410,9 @@ def main() -> None:
         else:
             tab = window.current_tab()
             if tab is not None and getattr(tab, "view", None) is not None:
-                tab.view.setUrl(resolve_url(target_url))
+                tab.view.setUrl(resolve_url(
+                    target_url,
+                    https_only=bool(window.settings.current.get("https_only"))))
 
     # Kullanıcı son kapatışta maksimize bıraktıysa tam ekran boyutunda
     # (maximized) aç; aksi halde kayıtlı normal pencere boyutu zaten
@@ -367,7 +421,31 @@ def main() -> None:
         window.showMaximized()
     else:
         window.show()
-    sys.exit(app.exec())
+
+    log.info("uygulama calistiriliyor (acilis tamam)")
+    try:
+        code = app.exec()
+    except Exception:                        # noqa: BLE001
+        # event loop içinde yutulmayan istisna: kalıcı iz bırak.
+        log.exception("olay dongusu istisna ile sonlandi")
+        raise
+    log.info("olay dongusu bitti, cikis kodu=%s", code)
+    sys.exit(code)
+
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except SystemExit:
+        raise
+    except BaseException:                    # noqa: BLE001
+        # Başlatma sırasındaki istisna: pencere hiç açılmadan düşerse
+        # buraya düşer. Pencere yokken kullanıcı yalnızca "bir şey
+        # açılmadı" görür; günlük tek kanıttır.
+        try:
+            from gem_browser.paths import log as _log
+            _log.exception("acilis sirasinda beklenmeyen istisna")
+        except Exception:                    # noqa: BLE001
+            log.exception("Exception — beklenmeyen hata (sessizce yutuldu)")
+            pass
+        raise

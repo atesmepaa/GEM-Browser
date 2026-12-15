@@ -2,14 +2,136 @@ import copy
 import json
 import os
 
-from gem_browser.paths import config_path, secure_chmod
+from gem_browser.paths import config_path, secure_chmod, log
 
 SETTINGS_FILE = config_path("gem_settings.json")
+
+
+# ---------------------------------------------------------------------------
+# Diskten okunan ayarların TİP DOĞRULAMASI
+# ---------------------------------------------------------------------------
+# Neden gerekli: `merged.update(data)` diskteki değeri olduğu gibi
+# varsayılanın ÜZERİNE yazıyordu. Bozuk ya da elle düzenlenmiş bir
+# gem_settings.json bu yüzden uygulamaya YANLIŞ TİPTE değerler sokabiliyordu
+# ve bu değerler yüzlerce yerde doğrudan kullanılıyordu. Ölçülen çökmeler:
+#
+#   * {"ui_theme": null}      -> settings["ui_theme"] None olur; tema
+#     kararları sessizce yanlış tarafa düşer.
+#   * {"language": []}        -> window.py `self.lang = ...["language"]`
+#     der; internal_pages'deki `_L10N.get(lang, ...)` "unhashable type:
+#     'list'" TypeError'ı verir ve gem://settings sayfası hiç üretilemez.
+#   * {"accent_color": 7}     -> theme.get_accent_color'da
+#     `(value or "").strip()` -> AttributeError; TÜM gem:// sayfaları
+#     (hepsi _theme_css çağırıyor) boş ekranla düşüyor.
+#
+# Kural basit ve muhafazakâr: varsayılanın TİPİyle uyuşmayan her değer
+# varsayılana döner. Böylece "eksik anahtar" ile "bozuk anahtar" aynı
+# güvenli sonucu üretir.
+#
+# bool, int'in alt sınıfı olduğu için bool anahtarları int'ten ÖNCE
+# ele alınır; aksi halde True/False değerleri tamsayı kabul edilirdi.
+
+# Değer kümesi kapalı olan alanlar. window.py:_handle_settings_save
+# bunları KAYDETMEK üzere zaten doğruluyor; aynı kural burada OKUMA
+# tarafına da uygulanır. Gerekçesi aynı: bu iki alan gem:// kökeninde
+# (tam güvenilir origin) HTML'e gömülüyor.
+ENUM_VALUES = {
+    "language": ("tr", "en"),
+    "ui_theme": ("dark", "light"),
+}
+
+# JSON'da "dict olmalı" ama içi serbest olan alanlar. Anahtarları da
+# düz string, değerleri de düz string olmayan girdiler atılır: site_zoom
+# {"host": factor} ve origin_permissions {"host|Feature": karar} biçiminde
+# yaşar, bozuk bir içerik pencere açılışında okunduğunda çökertir.
+_DICT_VALUE_TYPES = {
+    "site_zoom": (float, int),
+    "origin_permissions": str,
+}
+
+
+def _sanitize(merged: dict, defaults: dict) -> dict:
+    """Diskten okunmuş ayar sözlüğünü tip/ değer kümesi bakımından denetler.
+
+    Girdi DEĞİŞTİRİLMEZ; temizlenmiş bir kopya döner."""
+    out = dict(merged)
+    for key, default in defaults.items():
+        if key not in out:
+            continue
+        value = out[key]
+
+        # 1) KAPALI DEĞER KÜMELERİ (dil / tema)
+        if key in ENUM_VALUES:
+            if value not in ENUM_VALUES[key]:
+                out[key] = default
+            continue
+
+        # 2) SÖZLÜK OLMASI GEREKEN ALANLAR
+        if isinstance(default, dict):
+            if not isinstance(value, dict):
+                out[key] = default
+                continue
+            value_type = _DICT_VALUE_TYPES.get(key)
+            if value_type is not None:
+                cleaned = {}
+                for dkey, dval in value.items():
+                    if not isinstance(dkey, str) or not dkey:
+                        continue
+                    if value_type is str:
+                        if isinstance(dval, str) and dval in ("granted", "denied"):
+                            cleaned[dkey] = dval
+                    elif isinstance(dval, value_type) and not isinstance(dval, bool):
+                        try:
+                            factor = float(dval)
+                        except (TypeError, ValueError):
+                            log.debug("TypeError, ValueError — beklenen durum (sessizce yutuldu)", exc_info=True)
+                            continue
+                        # Zoom 0.25 – 3.0 aralığında; dışı çökertir.
+                        if 0.25 <= factor <= 3.0:
+                            cleaned[dkey] = factor
+                out[key] = cleaned
+            else:
+                out[key] = {k: v for k, v in value.items() if isinstance(k, str)}
+            continue
+
+        # 3) bool
+        if isinstance(default, bool):
+            if not isinstance(value, bool):
+                out[key] = default
+            continue
+
+        # 4) int  (bool zaten elendi; bool int'in alt sınıfı)
+        if isinstance(default, int):
+            if not isinstance(value, int) or isinstance(value, bool):
+                out[key] = default
+            continue
+
+        # 5) float
+        if isinstance(default, float):
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                out[key] = default
+            else:
+                try:
+                    out[key] = float(value)
+                except (TypeError, ValueError):
+                    log.debug("TypeError, ValueError — beklenen durum (sessizce yutuldu)", exc_info=True)
+                    out[key] = default
+            continue
+
+        # 6) str
+        if isinstance(default, str):
+            if not isinstance(value, str):
+                out[key] = default
+            continue
+    return out
 
 
 class BrowserSettings:
     def __init__(self):
         self.default_settings = {
+            # İlk açılış kurulumu bitti mi (gem://welcome). Bu anahtarı taşımayan
+            # bir ayar dosyası ESKİ kullanıcıya aittir; ona gösterilmez.
+            "setup_done": False,
             "ui_theme": "dark",
             "force_dark_web": False,
             "adblock_enabled": True,
@@ -26,6 +148,24 @@ class BrowserSettings:
             # bu yüzden değişiklik ancak uygulama yeniden başlatılınca
             # etkili olur (window.py Ayarlar'da bunu kullanıcıya belirtir).
             "hardware_acceleration": True,
+            # HTTPS-Only: http:// adresleri önce https:// ile denenir.
+            # Başarısız olursa tarayıcı http://'ye GERİ DÖNER ve kullanıcıya
+            # uyarı gösterir (bkz. browser_tab.CustomWebPage /
+            # BrowserTab._on_https_upgrade_failed). localhost, 127.0.0.1 ve
+            # özel ağ IP'leri (192.168.x.x, 10.x.x.x…) hiç yükseltilmez:
+            # yerel geliştirme sunucularının çoğu yalnızca http:// üzerinde
+            # çalışır ve bu adresler zaten router.py'de http olarak açılır.
+            "https_only": False,
+            # Her isteğe Sec-GPC: 1 ve DNT: 1 eklenir (reklam engellemeden
+            # BAĞIMSIZ çalışır; bkz. adblock.AdblockInterceptor).
+            "privacy_headers": False,
+            # Reklam engellemenin kapalı olduğu siteler: host -> True
+            "adblock_exceptions": {},
+            # Sözlükler (~4 MB) ilk açılışında indirildiği için varsayılan kapalı.
+            "spellcheck_enabled": False,
+            # Günde bir kez GitHub'dan yeni sürüm var mı diye bakılır.
+            "check_updates": True,
+            "last_update_check": 0.0,
             "low_ram_mode": False,  # BÜTÜN BU OPTİMİZASYONLARI TETİKLEYECEK AYAR
             "language": "tr",
             # Boş string = "varsayılan" anlamına gelir (bkz. gem_browser/theme.py
@@ -42,6 +182,15 @@ class BrowserSettings:
             # Sekme çubuğunu pencerenin solunda dikey liste olarak gösterir
             # (bkz. window.py _apply_tab_layout_mode / vertical sidebar).
             "vertical_tabs": False,
+            # Favoriler çubuğu araç çubuğunun ALTINDA ayrı bir satır olarak
+            # görünür. Varsayılan KAPALI (gizli): yeni sekme sayfasındaki
+            # kutucuklar zaten favorileri gösterdiği için ayrı bir çubuk
+            # ekranı doldurur. Ctrl+Shift+B veya menüden açılır, seçim
+            # burada saklanır.
+            "bookmarks_bar": False,
+            "compact_mode": False,
+            "sidebar_width": 220,
+            "sidebar_pinned": False,
             # Açılışta önceki oturumdan kalan sekmeler bulunduğunda
             # (bkz. window.py _restore_session_or_new_tab):
             #   False (varsayılan) -> kullanıcıya "geri yüklensin mi?" diye
@@ -117,9 +266,11 @@ class BrowserSettings:
                     # varsayılanları da kirletiyor ve "ilk yazım kazara
                     # çalışıyor" gibi görünüyordu.
                     merged = copy.deepcopy(self.default_settings)
+                    merged["setup_done"] = True
                     merged.update(data)
-                    return merged
+                    return _sanitize(merged, self.default_settings)
             except Exception:
+                log.exception("Exception — beklenmeyen hata (sessizce yutuldu)")
                 return copy.deepcopy(self.default_settings)
         return copy.deepcopy(self.default_settings)
 
@@ -152,6 +303,16 @@ class BrowserSettings:
             changed = self._changed_keys()
             merged = self.load()
             merged.update(changed)
+            # Yazmadan ÖNCE bir kez daha denetle. current bellekte
+            # tutulduğu sürece içine JSON'a yazılamayan bir değer
+            # girebilir (ör. site_zoom'a bir QSize/float yerine geçersiz
+            # nesne). json.dumps o durumda TypeError fırlatıyor ve save()
+            # sözleşmesi gereği "False dön, çökme" olmasına rağmen
+            # istisna YAYILDI: çağıranlar (izin kaydı, pencere kapanışı,
+            # site zoom zamanlayıcısı) beklenmedik bir hatayla düşüyordu.
+            # _sanitize bozuk girdiyi varsayılana indirgeyip dosyayı
+            # YİNE de geçerli tutar.
+            merged = _sanitize(merged, self.default_settings)
             atomic_write_text(SETTINGS_FILE, json.dumps(merged, indent=4, ensure_ascii=False))
             secure_chmod(SETTINGS_FILE)
             # Yerel görünümü de diske eşitle — yerine GÜNCEL dict'i koy
@@ -163,9 +324,17 @@ class BrowserSettings:
             self.current.update(merged)
             self._baseline = copy.deepcopy(merged)
             return True
-        except OSError:
+        except Exception:
             # Disk dolu/izin hatasında ayarlar kaydedilemeyebilir; çağıran
             # tarafın (window.py) akışı bunu beklemez — çökmek yerine sessiz
             # geç. Kaydedilemeyen ayarlar bir sonraki açılışta eski haline
             # döner; bu, kullanıcıyı çökertmekten iyidir.
+            #
+            # Kapsam bilerek OSError ile sınırlı DEĞİL: save() bir "sözleşme"
+            # fonksiyonu (True/False döner, istisna yaymaz) ve çağıranları
+            # CloseEvent, izin kaydı ve site-zoom zamanlayıcısı gibi akışlar.
+            # Yazma katmanı ayrıca json.dumps (TypeError/ValueError) ve
+            # atomic_write_text içindeki fsync/fchmod (OSError dışı hatalar)
+            # da yutabilir; hepsi aynı "kaydedemedim" sonucuna döner.
+            log.exception("Exception — beklenmeyen hata (sessizce yutuldu)")
             return False
